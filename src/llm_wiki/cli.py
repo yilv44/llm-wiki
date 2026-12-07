@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import http.server
 import webbrowser
 from pathlib import Path
 from typing import Annotated, Optional
@@ -37,6 +39,7 @@ from llm_wiki.mcp_server import run_mcp_stdio
 from llm_wiki.pack import build_context_pack
 from llm_wiki.project_compiler import compile_project_from_plan, generate_project_plan
 from llm_wiki.query import answer_query, run_llm_semantic_lint
+from llm_wiki.site_builder import build_editorial_site
 from llm_wiki.store import StateLedger, WikiStore
 from llm_wiki.trace_report import generate_trace_dashboard
 from llm_wiki.tracing import TraceStore
@@ -59,6 +62,8 @@ trace_app = typer.Typer(help="Inspect DeepSeek / LLM call traces, KV-Cache hit r
 app.add_typer(trace_app, name="trace")
 project_app = typer.Typer(help="Import and compile multi-month project evolution from Codex / Claude Code sessions.")
 app.add_typer(project_app, name="project")
+site_app = typer.Typer(help="Build or preview the Editorial Research Studio static frontend (Wiki + Graph + Traces).")
+app.add_typer(site_app, name="site")
 
 
 VaultOpt = Annotated[
@@ -738,6 +743,88 @@ def project_compile(
             title=f"wiki project compile ({project})",
         )
     )
+
+
+@site_app.command("build")
+def site_build(
+    out: Annotated[
+        Optional[Path],
+        typer.Option("--out", "-o", help="Output directory (defaults to <vault>/.wiki/site)."),
+    ] = None,
+    trace_limit: Annotated[
+        int,
+        typer.Option("--trace-limit", "-n", help="Max recent LLM trace spans to embed (0 to omit traces)."),
+    ] = 120,
+    open_browser: Annotated[
+        bool,
+        typer.Option("--open/--no-open", help="Open generated Editorial Studio in browser."),
+    ] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Compile the vault's Wiki pages, Graph, Chronicle, and Traces into a self-contained static Editorial Studio site."""
+    vp = _ensure_vault_exists(vault)
+    index_html, page_cnt, span_cnt = build_editorial_site(
+        vp,
+        out_dir=out,
+        trace_limit=trace_limit,
+    )
+    console.print(
+        Panel.fit(
+            f"[green]Editorial Research Studio built:[/green] `{index_html}`\n"
+            f"Pages compiled: [bold]{page_cnt}[/bold] | Trace spans embedded: [bold]{span_cnt}[/bold]\n"
+            f"Views: Knowledge Wiki · Evolution Chronicle · Interactive Atlas · Trace Observatory",
+            title="wiki site build",
+        )
+    )
+    if open_browser:
+        webbrowser.open(index_html.as_uri())
+
+
+@site_app.command("serve")
+def site_serve(
+    port: Annotated[int, typer.Option("--port", "-p", help="Local HTTP port to serve on.")] = 8765,
+    host: Annotated[str, typer.Option("--host", help="Bind address.")] = "127.0.0.1",
+    out: Annotated[
+        Optional[Path],
+        typer.Option("--out", "-o", help="Output directory (defaults to <vault>/.wiki/site)."),
+    ] = None,
+    trace_limit: Annotated[
+        int,
+        typer.Option("--trace-limit", "-n", help="Max recent LLM trace spans to embed (0 to omit traces)."),
+    ] = 120,
+    open_browser: Annotated[
+        bool,
+        typer.Option("--open/--no-open", help="Open local URL in browser."),
+    ] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Build the Editorial Research Studio site and serve it over a lightweight local HTTP server."""
+    vp = _ensure_vault_exists(vault)
+    index_html, page_cnt, span_cnt = build_editorial_site(
+        vp,
+        out_dir=out,
+        trace_limit=trace_limit,
+    )
+    site_dir = index_html.parent
+    url = f"http://{host}:{port}"
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(site_dir))
+    httpd = http.server.ThreadingHTTPServer((host, port), handler)
+    console.print(
+        Panel.fit(
+            f"[green]Serving Editorial Research Studio at:[/green] [bold]{url}[/bold]\n"
+            f"Directory: `{site_dir}` ({page_cnt} pages, {span_cnt} trace spans)\n"
+            f"Press [bold]Ctrl+C[/bold] to stop.",
+            title="wiki site serve",
+        )
+    )
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Stopped local site server.[/yellow]")
+    finally:
+        httpd.server_close()
 
 
 if __name__ == "__main__":

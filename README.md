@@ -4,7 +4,7 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-轻量、本地优先（Local-first）的个人 **LLM Wiki** 工具：以 **Obsidian Markdown + Git** 为唯一正本，用单文件 **SQLite FTS5** 做轻量双语全文与双链检索（无图数据库、无常驻后端），将你的 **Zotero 论文与批注**、**GPT / Gemini / Claude 网页对话** 与 **网页/GitHub 资料** 持续编译为可追溯、可演进、人机共享的活知识库，并内置 **DeepSeek 全链路 Trace 追踪与离线 HTML 回放看板**。
+轻量、本地优先（Local-first）的个人 **LLM Wiki** 工具：以 **Obsidian Markdown + Git** 为唯一正本，用单文件 **SQLite FTS5** 做轻量双语全文与双链检索（无图数据库、无常驻后端），将你的 **Zotero 论文与批注**、**GPT / Gemini / Claude 网页对话** 与 **网页/GitHub 资料** 持续编译为可追溯、可演进、人机共享的活知识库，并内置 **Editorial Research Studio 静态知识工作台**与 **DeepSeek 全链路 Trace 追踪看板**。
 
 ---
 
@@ -40,6 +40,7 @@ flowchart LR
     WIKI --> IDX["确定性 index.md + SQLite FTS5"]
 
     IDX --> OBS["Obsidian 浏览 & Graph View"]
+    IDX --> SITE["wiki site build / serve<br/>(Editorial Studio 静态工作台)"]
     IDX --> PACK["wiki query / wiki pack<br/>(一键喂给网页端 AI)"]
     IDX --> MCP["wiki mcp<br/>(极简 3 工具只读 MCP)"]
     IDX --> LINT["wiki lint<br/>(断链 / 孤立页 / 膨胀比检查)"]
@@ -174,6 +175,16 @@ uv run wiki trace stats --days 30                               # Token、KV-Cac
 uv run wiki trace show sp_1e17                                  # 查看单次调用 Prompt / 思考链 / 响应
 uv run wiki trace report                                        # 生成单文件 HTML 看板并在浏览器打开
 uv run wiki trace prune --keep-days 30                          # 清理旧压缩正文 Blob，保留统计账本
+```
+
+### 6. Editorial Research Studio 静态知识工作台（网页端）
+
+无需启动常驻后端或数据库，一键将整个 Vault 编译为静态站点（`<vault>/.wiki/site/`），集成了 **Knowledge Wiki（双链悬浮预览 / KaTeX / Mermaid）**、**Evolution Chronicle（项目决策演进时间线）**、**Interactive Atlas（交互式关系图谱）** 与 **Trace Observatory** 四个视图：
+
+```powershell
+uv run wiki site build                                          # 编译静态工作台并在浏览器打开
+uv run wiki site serve                                          # 本机 127.0.0.1:8765 轻量预览
+uv run wiki site build --out ./exported-site --trace-limit 0    # 导出不含 Trace 正文的干净版本
 ```
 
 ---
