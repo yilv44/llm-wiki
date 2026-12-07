@@ -1,0 +1,47 @@
+[project]
+name = "llm-wiki"
+version = "0.1.0"
+description = "Lightweight local-first personal LLM Wiki with Zotero, Obsidian, multi-AI chat, and minimal MCP support."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "html2text>=2024.2.26",
+    "httpx>=0.28.0",
+    "mcp>=1.6.0",
+    "openai>=1.60.0",
+    "pydantic>=2.10.0",
+    "pymupdf>=1.25.0",
+    "pyperclip>=1.9.0",
+    "pysocks>=1.7.1",
+    "python-dotenv>=1.0.1",
+    "pyyaml>=6.0.2",
+    "rich>=13.9.0",
+    "socksio>=1.0.0",
+    "tomli-w>=1.0.0",
+    "trafilatura>=2.0.0",
+    "typer>=0.15.0",
+]
+
+[project.optional-dependencies]
+gemini = [
+    "google-genai>=3.5.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+wiki = "llm_wiki.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llm_wiki"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

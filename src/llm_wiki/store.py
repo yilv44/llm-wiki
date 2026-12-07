@@ -1,0 +1,430 @@
+"""Disposable SQLite FTS5 + wikilink index and SHA-256 ingest state ledger."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from llm_wiki.models import SearchHit
+from llm_wiki.vault import list_wiki_pages, slugify
+
+_CJK_CHAR_RE = re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf])")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
+_LATIN_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-\.]*[A-Za-z0-9]|[A-Za-z0-9]")
+
+_STOPWORDS_EN = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
+    "from", "how", "in", "is", "it", "of", "on", "or", "that", "the", "this",
+    "to", "vs", "was", "were", "what", "when", "where", "which", "who", "why", "with",
+}
+_STOPCHARS_ZH = set("的了是在和与对为什么怎么吗呢这那一个中上下有把被从到用以或等哪谁几很都也就要会能可把让给")
+
+_HISTORICAL_HINTS = (
+    "历史", "演进", "演变", "为什么放弃", "放弃", "废弃", "旧方案", "旧版", "曾经",
+    "推翻", "取代", "替代", "superseded", "abandoned", "history", "evolution", "pivot", "deprecated",
+)
+
+_TEXT_EXTENSIONS = {".md", ".txt", ".json", ".toml", ".yaml", ".yml"}
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    """Compute SHA-256 of a file, normalizing CRLF->LF for text files to avoid OS/Obsidian line-ending churn."""
+    if path.suffix.lower() in _TEXT_EXTENSIONS:
+        normalized = path.read_bytes().replace(b"\r\n", b"\n")
+        return hashlib.sha256(normalized).hexdigest()
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def normalize_for_fts(text: str) -> str:
+    """Space-separate CJK characters while keeping ASCII/Latin words intact for SQLite FTS5."""
+    spaced = _CJK_CHAR_RE.sub(r" \1 ", text)
+    return re.sub(r"\s+", " ", spaced).strip()
+
+
+def is_historical_query(query: str) -> bool:
+    low = query.lower()
+    return any(hint in low for hint in _HISTORICAL_HINTS)
+
+
+def build_fts_query(raw_query: str) -> str:
+    """Build a precision-oriented bilingual FTS5 MATCH expression.
+
+    - Keeps meaningful English/alphanumeric terms (filtering stopwords).
+    - Converts contiguous Chinese runs into adjacent bigrams (and short exact phrases)
+      instead of noisy isolated unigrams, eliminating false matches on common chars.
+    """
+    clauses: list[str] = []
+    seen: set[str] = set()
+
+    def _add(expr: str) -> None:
+        key = expr.lower()
+        if key not in seen:
+            seen.add(key)
+            clauses.append(expr)
+
+    # 1. Latin / numeric / code tokens (e.g. FTS5, BM25, Case-42, v0.3)
+    for tok in _LATIN_TOKEN_RE.findall(raw_query):
+        low = tok.lower()
+        if low in _STOPWORDS_EN:
+            continue
+        if len(tok) == 1 and not tok.isdigit():
+            continue
+        escaped = tok.replace('"', '""')
+        _add(f'"{escaped}"')
+
+    # 2. Chinese runs: strip stop-characters at edges/inside, then emit bigrams + short phrase
+    single_zh_fallback: list[str] = []
+    for run in _CJK_RUN_RE.findall(raw_query):
+        # Split on stop-characters so phrases don't bridge across "的/了/是/为什么"
+        sub_runs = re.split(f"[{''.join(_STOPCHARS_ZH)}]+", run)
+        for sub in sub_runs:
+            sub = sub.strip()
+            if not sub:
+                continue
+            if len(sub) == 1:
+                single_zh_fallback.append(sub)
+                continue
+            # Short exact phrase (2-5 chars) matches adjacent tokens in normalized FTS5
+            if 2 <= len(sub) <= 5:
+                phrase = " ".join(sub)
+                _add(f'"{phrase}"')
+            # Adjacent bigrams handle longer Chinese compound words cleanly
+            for i in range(len(sub) - 1):
+                bg = f"{sub[i]} {sub[i + 1]}"
+                _add(f'"{bg}"')
+
+    # Only fall back to single Chinese chars if no stronger terms were extracted
+    if not clauses and single_zh_fallback:
+        for ch in single_zh_fallback:
+            _add(f'"{ch}"')
+
+    return " OR ".join(clauses)
+
+
+class StateLedger:
+    """Tracks SHA-256 fingerprints of ingested raw files in `.wiki/state.json`."""
+
+    def __init__(self, vault_path: Path) -> None:
+        self.path = vault_path / ".wiki" / "state.json"
+        self.data: dict[str, dict[str, Any]] = {}
+        self.load()
+
+    def load(self) -> None:
+        if self.path.is_file():
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.data = loaded
+            except json.JSONDecodeError:
+                self.data = {}
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps(self.data, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    def get(self, raw_rel_path: str) -> dict[str, Any] | None:
+        return self.data.get(raw_rel_path)
+
+    def is_unchanged(self, raw_rel_path: str, file_sha256: str) -> bool:
+        rec = self.data.get(raw_rel_path)
+        return rec is not None and rec.get("sha256") == file_sha256
+
+    def record(
+        self,
+        raw_rel_path: str,
+        file_sha256: str,
+        primary_page: str,
+        concept_pages: list[str],
+        model: str,
+        tokens_used: int = 0,
+    ) -> None:
+        self.data[raw_rel_path] = {
+            "sha256": file_sha256,
+            "compiled_at": datetime.now().isoformat(timespec="seconds"),
+            "primary_page": primary_page,
+            "concept_pages": concept_pages,
+            "model": model,
+            "tokens_used": tokens_used,
+        }
+        self.save()
+
+
+class WikiStore:
+    """Disposable local SQLite FTS5 + wikilink edge cache (`.wiki/index.sqlite`)."""
+
+    def __init__(self, vault_path: Path) -> None:
+        self.vault_path = vault_path.resolve()
+        self.db_path = self.vault_path / ".wiki" / "index.sqlite"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _ensure_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS pages (
+                    slug TEXT PRIMARY KEY,
+                    rel_path TEXT UNIQUE NOT NULL,
+                    page_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'draft',
+                    project_role TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    tags TEXT NOT NULL,
+                    sources TEXT NOT NULL,
+                    updated TEXT NOT NULL,
+                    char_count INTEGER NOT NULL
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
+                    slug UNINDEXED,
+                    title,
+                    summary,
+                    tags,
+                    body,
+                    tokenize='unicode61'
+                );
+
+                CREATE TABLE IF NOT EXISTS links (
+                    source_slug TEXT NOT NULL,
+                    target_raw TEXT NOT NULL,
+                    target_slug TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_slug);
+                CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_slug);
+                """
+            )
+            # Seamless schema migration for vaults created before v0.3
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(pages)").fetchall()}
+            if "status" not in cols:
+                conn.execute("ALTER TABLE pages ADD COLUMN status TEXT NOT NULL DEFAULT 'draft'")
+            if "project_role" not in cols:
+                conn.execute("ALTER TABLE pages ADD COLUMN project_role TEXT NOT NULL DEFAULT ''")
+
+    def page_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM pages").fetchone()
+        return int(row[0]) if row else 0
+
+    def rebuild(self) -> int:
+        """Rebuild the entire SQLite index deterministically from Markdown files."""
+        pages = list_wiki_pages(self.vault_path)
+        lookup: dict[str, str] = {}
+        for page in pages:
+            lookup[page.slug.lower()] = page.slug
+            lookup[page.frontmatter.title.strip().lower()] = page.slug
+            lookup[slugify(page.frontmatter.title).lower()] = page.slug
+
+        with self._connect() as conn:
+            conn.execute("DELETE FROM pages")
+            conn.execute("DELETE FROM pages_fts")
+            conn.execute("DELETE FROM links")
+
+            for page in pages:
+                tags_json = json.dumps(page.frontmatter.tags, ensure_ascii=False)
+                sources_json = json.dumps(page.frontmatter.sources, ensure_ascii=False)
+                conn.execute(
+                    """
+                    INSERT INTO pages
+                    (slug, rel_path, page_type, status, project_role, title, summary, tags, sources, updated, char_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        page.slug,
+                        page.rel_path,
+                        page.frontmatter.type,
+                        page.frontmatter.status,
+                        page.frontmatter.project_role or "",
+                        page.frontmatter.title,
+                        page.frontmatter.summary,
+                        tags_json,
+                        sources_json,
+                        page.frontmatter.updated,
+                        page.char_count,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO pages_fts (slug, title, summary, tags, body)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        page.slug,
+                        normalize_for_fts(page.frontmatter.title),
+                        normalize_for_fts(page.frontmatter.summary),
+                        normalize_for_fts(" ".join(page.frontmatter.tags)),
+                        normalize_for_fts(page.body),
+                    ),
+                )
+                for raw_target in page.wikilinks:
+                    base_target = raw_target.split("/")[-1]
+                    resolved = (
+                        lookup.get(raw_target.lower())
+                        or lookup.get(base_target.lower())
+                        or lookup.get(slugify(base_target).lower())
+                        or slugify(base_target)
+                    )
+                    conn.execute(
+                        "INSERT INTO links (source_slug, target_raw, target_slug) VALUES (?, ?, ?)",
+                        (page.slug, raw_target, resolved),
+                    )
+        return len(pages)
+
+    def get_backlinks(self, slug: str) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT source_slug FROM links WHERE target_slug = ? AND source_slug != ? ORDER BY source_slug",
+                (slug, slug),
+            ).fetchall()
+        return [r["source_slug"] for r in rows]
+
+    def get_outlinks(self, slug: str) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT l.target_slug
+                FROM links l
+                JOIN pages p ON p.slug = l.target_slug
+                WHERE l.source_slug = ? AND l.target_slug != ?
+                ORDER BY l.target_slug
+                """,
+                (slug, slug),
+            ).fetchall()
+        return [r["target_slug"] for r in rows]
+
+    def get_neighbors(self, slug: str) -> list[str]:
+        seen: set[str] = set()
+        neighbors: list[str] = []
+        for s in self.get_outlinks(slug) + self.get_backlinks(slug):
+            if s not in seen:
+                seen.add(s)
+                neighbors.append(s)
+        return neighbors
+
+    def get_page_row(self, slug: str) -> SearchHit | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM pages WHERE slug = ?", (slug,)).fetchone()
+        if not row:
+            return None
+        return SearchHit(
+            slug=row["slug"],
+            rel_path=row["rel_path"],
+            page_type=row["page_type"],
+            title=row["title"],
+            summary=row["summary"],
+            tags=json.loads(row["tags"]),
+            backlinks=self.get_backlinks(row["slug"]),
+        )
+
+    def search(
+        self,
+        query: str,
+        limit: int = 8,
+        page_type: str | None = None,
+        *,
+        include_superseded_penalty: bool = True,
+    ) -> list[SearchHit]:
+        """Search wiki pages using properly weighted SQLite FTS5 BM25 + status awareness."""
+        fts_expr = build_fts_query(query)
+        historical = is_historical_query(query)
+        fetch_limit = max(limit * 3, 20)
+        hits: list[SearchHit] = []
+
+        with self._connect() as conn:
+            if fts_expr:
+                # 5 columns in pages_fts: slug (UNINDEXED -> 0.0), title (4.0), summary (2.5), tags (2.0), body (1.0)
+                sql = """
+                    SELECT
+                        p.slug, p.rel_path, p.page_type, p.status, p.project_role,
+                        p.title, p.summary, p.tags,
+                        bm25(pages_fts, 0.0, 4.0, 2.5, 2.0, 1.0) AS rank_score,
+                        snippet(pages_fts, 4, '[', ']', ' ... ', 20) AS snip
+                    FROM pages_fts
+                    JOIN pages p ON p.slug = pages_fts.slug
+                    WHERE pages_fts MATCH ?
+                """
+                params: list[Any] = [fts_expr]
+                if page_type:
+                    sql += " AND p.page_type = ?"
+                    params.append(page_type)
+                sql += " ORDER BY rank_score ASC LIMIT ?"
+                params.append(fetch_limit)
+                try:
+                    rows = conn.execute(sql, params).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+
+                for row in rows:
+                    raw_score = max(0.001, -float(row["rank_score"]))
+                    # Gently discount superseded pages unless user asks about history/pivots
+                    if include_superseded_penalty and not historical and row["status"] == "superseded":
+                        raw_score *= 0.55
+                    if row["project_role"] == "overview":
+                        raw_score *= 1.15
+                    hits.append(
+                        SearchHit(
+                            slug=row["slug"],
+                            rel_path=row["rel_path"],
+                            page_type=row["page_type"],
+                            title=row["title"],
+                            summary=row["summary"],
+                            tags=json.loads(row["tags"]),
+                            score=round(raw_score, 4),
+                            snippet=row["snip"] or "",
+                            backlinks=self.get_backlinks(row["slug"]),
+                        )
+                    )
+                hits.sort(key=lambda h: h.score, reverse=True)
+                hits = hits[:limit]
+
+            # Fallback substring search if FTS returned nothing
+            if not hits and query.strip():
+                like_pat = f"%{query.strip()}%"
+                sql = """
+                    SELECT slug, rel_path, page_type, title, summary, tags
+                    FROM pages
+                    WHERE (title LIKE ? OR summary LIKE ? OR tags LIKE ? OR slug LIKE ?)
+                """
+                params = [like_pat, like_pat, like_pat, like_pat]
+                if page_type:
+                    sql += " AND page_type = ?"
+                    params.append(page_type)
+                sql += " ORDER BY updated DESC LIMIT ?"
+                params.append(limit)
+                for row in conn.execute(sql, params).fetchall():
+                    hits.append(
+                        SearchHit(
+                            slug=row["slug"],
+                            rel_path=row["rel_path"],
+                            page_type=row["page_type"],
+                            title=row["title"],
+                            summary=row["summary"],
+                            tags=json.loads(row["tags"]),
+                            score=0.5,
+                            snippet=row["summary"],
+                            backlinks=self.get_backlinks(row["slug"]),
+                        )
+                    )
+        return hits
