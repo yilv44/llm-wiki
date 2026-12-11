@@ -13,10 +13,10 @@
 - [ ] 细化 Zotero 批注清洗：按高亮颜色标签分组展示（如关键论点/疑问/摘录），并支持自定义过滤规则。
 
 ## 3. 可定制化、性能优化与工程打磨
-- [ ] **检索与查询延迟优化**（当前百页级实测本地 FTS5 约 400ms、Index-First 路由约 2.2s）：
-  - 本地检索不再每次全量读盘解析所有 Markdown（改为直接查 SQLite `pages` 表元数据，仅按需读最终选中的 5 个文件，可将本地耗时从 ~400ms 压至 **<15ms**）；
-  - 为 Index-First 路由加「置信度门控」（本地 FTS5 高置信精确命中时跳过路由调用）与路由结果缓存；
-  - `wiki query` 支持流式输出（Streaming）降低首字等待体感。
+- [x] **检索与查询延迟优化**（已完成无损提速与流式输出）：
+  - [x] 本地检索改为 `stat` 指纹校验 + SQLite `pages` 元数据直查，仅按需读最终选中的 Top-K 文件（0 精度损失，114 页实测本地检索从 ~400ms 压至 **~50ms，约 8x 提速**）；
+  - [x] `wiki query` 支持真流式输出（Streaming）并完整保留 DeepSeek KV-Cache 统计与 Trace；
+  - [ ] （按需）为 Index-First 路由增加可选置信度门控与本地缓存。
 - [ ] **Prompt 与页面模板外置化（`templates/`）**：将论文卡、概念页、聊天萃取等模板从代码中抽离到 Vault 外部可编辑文件，支持切换不同风格（精简版 / 深读版 / 英文版）而无需改 Python 代码。
 - [ ] **`wiki trace replay <span_id> --model ...`**：直接复用 `.wiki/traces/blobs/` 中的历史输入换模型（如 `deepseek-reasoner`）或改模板重跑，并在终端 / HTML 看板对比效果与成本。
 - [ ] 实测将 `wiki mcp` 挂载进本地 Coding Agent（Claude Code / Codex / Cursor / Antigravity），并补充 `wiki lint --sync-raw` 显式同步旧文件哈希命令。

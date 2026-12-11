@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import TypeVar
+from typing import Callable, TypeVar
 
 from pydantic import BaseModel
 
@@ -44,6 +44,19 @@ class BaseLLMClient(ABC):
     @abstractmethod
     def generate_text(self, system: str, user: str) -> tuple[str, LLMUsage]:
         """Generate plain Markdown/text response."""
+
+    def generate_text_stream(
+        self,
+        system: str,
+        user: str,
+        *,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> tuple[str, LLMUsage]:
+        """Generate text with incremental chunk callbacks (falls back to non-streaming by default)."""
+        text, usage = self.generate_text(system, user)
+        if on_chunk and text:
+            on_chunk(text)
+        return text, usage
 
     @abstractmethod
     def generate_json(self, system: str, user: str, schema: type[T]) -> tuple[T, LLMUsage]:

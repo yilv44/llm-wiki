@@ -2376,7 +2376,9 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
   let interactiveMode = false;
   let hasGdocsInbox = false;
   let hasWechatSession = false;
+  let wechatListening = false;
   let radarPollTimer = null;
+  let wechatLiveRefreshTimer = null;
   const radarSelected = new Set();
 
   const RADAR_CAT_LABELS = {
@@ -2426,7 +2428,15 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
     promoteBtn.textContent = `编译选中项 (${cnt})`;
     fetchBtn.disabled = !interactiveMode;
     wechatBtn.disabled = !interactiveMode || !hasWechatSession;
-    wechatBtn.title = hasWechatSession ? "拉取微信 ClawBot 未读转发与截图" : "请先运行 uv run wiki wechat login 扫码绑定";
+    if (wechatListening) {
+      wechatBtn.textContent = "● 微信实时监听中";
+      wechatBtn.style.borderColor = "var(--sage)";
+      wechatBtn.style.color = "var(--sage)";
+      wechatBtn.title = "微信 ClawBot 正在后台实时长轮询，手机转发后几秒内自动出现";
+    } else {
+      wechatBtn.textContent = "↓ 同步微信";
+      wechatBtn.title = hasWechatSession ? "拉取微信 ClawBot 未读转发与截图" : "请先运行 uv run wiki wechat login 扫码绑定";
+    }
     gdocBtn.disabled = !interactiveMode;
     inboxBtn.disabled = !interactiveMode;
     promoteBtn.disabled = !interactiveMode || cnt === 0;
@@ -2657,6 +2667,10 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
     });
     const data = await r.json();
     if (data.job) showRadarBanner(data.job);
+    if (data.already_listening) {
+      await refreshRadarFromApi();
+      return;
+    }
     if (r.ok) startJobPolling();
   }
 
@@ -2690,10 +2704,16 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
         interactiveMode = true;
         hasGdocsInbox = Boolean(data.has_gdocs_inbox);
         hasWechatSession = Boolean(data.has_wechat_session);
+        wechatListening = Boolean(data.wechat_listening);
         const pill = document.getElementById("radar-mode-pill");
-        pill.textContent = "● 本地交互已就绪";
+        pill.textContent = wechatListening ? "● 本地交互 + 微信实时监听" : "● 本地交互已就绪";
         pill.classList.add("live");
         updateRadarActionButtons();
+        if (wechatListening && !wechatLiveRefreshTimer) {
+          wechatLiveRefreshTimer = setInterval(() => {
+            if (currentView === "radar" && !radarPollTimer) refreshRadarFromApi();
+          }, 8000);
+        }
         if (data.job && data.job.status === "running") {
           showRadarBanner(data.job);
           startJobPolling();

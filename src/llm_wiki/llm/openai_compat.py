@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 import traceback
-from typing import TypeVar
+from typing import Callable, TypeVar
 
 from openai import OpenAI
 from pydantic import BaseModel
@@ -123,6 +123,88 @@ class OpenAICompatClient(BaseLLMClient):
                     usage=LLMUsage(),
                     system_prompt=system,
                     user_prompt=user,
+                    error=str(exc),
+                    error_traceback=traceback.format_exc(),
+                )
+            raise
+
+    def generate_text_stream(
+        self,
+        system: str,
+        user: str,
+        *,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> tuple[str, LLMUsage]:
+        """Stream text tokens incrementally while still capturing full usage, cache hits, and trace spans."""
+        t0 = time.perf_counter()
+        chunks: list[str] = []
+        reasoning_chunks: list[str] = []
+        usage = LLMUsage()
+        try:
+            stream = self._client.chat.completions.create(
+                model=self.settings.model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                temperature=self.settings.temperature,
+                max_tokens=self.settings.max_tokens,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+            for event in stream:
+                if getattr(event, "usage", None) is not None:
+                    usage = self._extract_usage(event)
+                choices = getattr(event, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+                piece = getattr(delta, "content", None)
+                if piece:
+                    chunks.append(piece)
+                    if on_chunk is not None:
+                        on_chunk(piece)
+                r_piece = getattr(delta, "reasoning_content", None)
+                if r_piece is None:
+                    extra = getattr(delta, "model_extra", None) or {}
+                    r_piece = extra.get("reasoning_content")
+                if r_piece:
+                    reasoning_chunks.append(str(r_piece))
+
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            full_text = "".join(chunks).strip()
+            reasoning = "".join(reasoning_chunks).strip() or None
+            if self.trace_store is not None:
+                self.trace_store.record_span(
+                    provider=self.settings.provider,
+                    model=self.settings.model,
+                    stage="generate_text_stream",
+                    attempt=1,
+                    status="ok",
+                    latency_ms=latency_ms,
+                    usage=usage,
+                    system_prompt=system,
+                    user_prompt=user,
+                    raw_response=full_text,
+                    reasoning_content=reasoning,
+                )
+            return full_text, usage
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if self.trace_store is not None:
+                self.trace_store.record_span(
+                    provider=self.settings.provider,
+                    model=self.settings.model,
+                    stage="generate_text_stream",
+                    attempt=1,
+                    status="error",
+                    latency_ms=latency_ms,
+                    usage=usage,
+                    system_prompt=system,
+                    user_prompt=user,
+                    raw_response="".join(chunks),
                     error=str(exc),
                     error_traceback=traceback.format_exc(),
                 )

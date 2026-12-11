@@ -16,6 +16,7 @@ import html
 import json
 import random
 import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -643,6 +644,7 @@ def listen_wechat_forever(
     wiki_cfg: WikiConfig,
     *,
     auto_compile: bool = False,
+    stop_event: threading.Event | None = None,
     on_event: Callable[[str], None] | None = None,
     on_item_processed: Callable[[RadarItem, bool], None] | None = None,
 ) -> None:
@@ -655,9 +657,15 @@ def listen_wechat_forever(
     ilink = WeChatILinkClient(base_url=session.baseurl, bot_token=session.bot_token)
     seen_set = set(session.seen_message_ids)
 
-    while True:
+    def _sleep_or_stop(seconds: float) -> bool:
+        if stop_event is not None:
+            return stop_event.wait(seconds)
+        time.sleep(seconds)
+        return False
+
+    while stop_event is None or not stop_event.is_set():
         try:
-            resp = ilink.get_updates(session.get_updates_buf, timeout=45.0)
+            resp = ilink.get_updates(session.get_updates_buf, timeout=40.0)
         except httpx.TimeoutException:
             continue
         except KeyboardInterrupt:
@@ -665,14 +673,16 @@ def listen_wechat_forever(
         except Exception as exc:
             if on_event:
                 on_event(f"Poll error (retrying in 4s): {exc}")
-            time.sleep(4.0)
+            if _sleep_or_stop(4.0):
+                break
             continue
 
         ret = resp.get("ret", 0)
         if ret != 0:
             if on_event:
                 on_event(f"iLink returned ret={ret}; retrying in 5s...")
-            time.sleep(5.0)
+            if _sleep_or_stop(5.0):
+                break
             continue
 
         new_buf = resp.get("get_updates_buf")

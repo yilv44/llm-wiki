@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -165,6 +167,61 @@ class StateLedger:
         self.save()
 
 
+@dataclass
+class PageMeta:
+    """Lightweight page metadata served directly from SQLite without reading Markdown files."""
+
+    slug: str
+    rel_path: str
+    page_type: str
+    status: str
+    project_role: str
+    title: str
+    summary: str
+    tags: list[str] = field(default_factory=list)
+    updated: str = ""
+
+
+def compute_wiki_fingerprint(vault_path: Path) -> str:
+    """Fast stat-only fingerprint over wiki/**/*.md (~1-2ms for 100+ files; zero file reads)."""
+    wiki_dir = vault_path / "wiki"
+    if not wiki_dir.is_dir():
+        return "empty"
+
+    records: list[str] = []
+    for sub in ("papers", "concepts", "sources", "synthesis"):
+        sub_dir = wiki_dir / sub
+        if not sub_dir.is_dir():
+            continue
+        with os.scandir(sub_dir) as it:
+            for entry in it:
+                if entry.is_file() and entry.name.endswith(".md"):
+                    st = entry.stat()
+                    records.append(f"{sub}/{entry.name}:{st.st_mtime_ns}:{st.st_size}")
+
+    projects_dir = wiki_dir / "projects"
+    if projects_dir.is_dir():
+        stack = [projects_dir]
+        while stack:
+            cur = stack.pop()
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir():
+                        stack.append(Path(entry.path))
+                    elif entry.is_file() and entry.name.endswith(".md"):
+                        st = entry.stat()
+                        rel = Path(entry.path).relative_to(wiki_dir).as_posix()
+                        records.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+
+    if not records:
+        return "empty"
+    records.sort()
+    h = hashlib.sha1("\n".join(records).encode("utf-8")).hexdigest()[:20]
+    return f"{len(records)}:{h}"
+
+
 class WikiStore:
     """Disposable local SQLite FTS5 + wikilink edge cache (`.wiki/index.sqlite`)."""
 
@@ -212,6 +269,11 @@ class WikiStore:
                     target_slug TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_links_source ON links(source_slug);
                 CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_slug);
                 """
@@ -228,8 +290,45 @@ class WikiStore:
             row = conn.execute("SELECT COUNT(*) FROM pages").fetchone()
         return int(row[0]) if row else 0
 
-    def rebuild(self) -> int:
+    def ensure_fresh(self) -> bool:
+        """Rebuild SQLite only when wiki/**/*.md stat fingerprint changed. Returns True if rebuilt."""
+        fp = compute_wiki_fingerprint(self.vault_path)
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'vault_fingerprint'").fetchone()
+            cached_fp = str(row[0]) if row else ""
+            if cached_fp == fp:
+                return False
+        self.rebuild(fingerprint=fp)
+        return True
+
+    def list_page_metas(self) -> list[PageMeta]:
+        """Return lightweight metadata for all indexed pages in a single SQLite query (<1ms)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT slug, rel_path, page_type, status, project_role, title, summary, tags, updated
+                FROM pages
+                ORDER BY page_type, slug
+                """
+            ).fetchall()
+        return [
+            PageMeta(
+                slug=r["slug"],
+                rel_path=r["rel_path"],
+                page_type=r["page_type"],
+                status=r["status"],
+                project_role=r["project_role"],
+                title=r["title"],
+                summary=r["summary"],
+                tags=json.loads(r["tags"]),
+                updated=r["updated"],
+            )
+            for r in rows
+        ]
+
+    def rebuild(self, *, fingerprint: str | None = None) -> int:
         """Rebuild the entire SQLite index deterministically from Markdown files."""
+        fp = fingerprint if fingerprint is not None else compute_wiki_fingerprint(self.vault_path)
         pages = list_wiki_pages(self.vault_path)
         lookup: dict[str, str] = {}
         for page in pages:
@@ -290,6 +389,10 @@ class WikiStore:
                         "INSERT INTO links (source_slug, target_raw, target_slug) VALUES (?, ?, ?)",
                         (page.slug, raw_target, resolved),
                     )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('vault_fingerprint', ?)",
+                (fp,),
+            )
         return len(pages)
 
     def get_backlinks(self, slug: str) -> list[str]:
@@ -352,6 +455,13 @@ class WikiStore:
         fetch_limit = max(limit * 3, 20)
         hits: list[SearchHit] = []
 
+        def _backlinks_in_conn(conn: sqlite3.Connection, slug: str) -> list[str]:
+            brows = conn.execute(
+                "SELECT DISTINCT source_slug FROM links WHERE target_slug = ? AND source_slug != ? ORDER BY source_slug",
+                (slug, slug),
+            ).fetchall()
+            return [r["source_slug"] for r in brows]
+
         with self._connect() as conn:
             if fts_expr:
                 # 5 columns in pages_fts: slug (UNINDEXED -> 0.0), title (4.0), summary (2.5), tags (2.0), body (1.0)
@@ -393,7 +503,7 @@ class WikiStore:
                             tags=json.loads(row["tags"]),
                             score=round(raw_score, 4),
                             snippet=row["snip"] or "",
-                            backlinks=self.get_backlinks(row["slug"]),
+                            backlinks=_backlinks_in_conn(conn, row["slug"]),
                         )
                     )
                 hits.sort(key=lambda h: h.score, reverse=True)
@@ -424,7 +534,7 @@ class WikiStore:
                             tags=json.loads(row["tags"]),
                             score=0.5,
                             snippet=row["summary"],
-                            backlinks=self.get_backlinks(row["slug"]),
+                            backlinks=_backlinks_in_conn(conn, row["slug"]),
                         )
                     )
         return hits

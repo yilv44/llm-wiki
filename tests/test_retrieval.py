@@ -131,3 +131,81 @@ def test_extract_relevant_sections_preserves_matching_tail_section() -> None:
     sliced = extract_relevant_sections(body, ["Adaptive Stopping", "Evaluation"], max_chars=800)
     assert "12,340 tokens" in sliced
     assert "Short intro." in sliced
+
+
+def test_lazy_topk_reads_fingerprint_and_streaming(tmp_path: Path, monkeypatch) -> None:
+    import llm_wiki.retrieval as retrieval_mod
+    from llm_wiki.query import answer_query
+
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Speed Test")
+    cfg = load_config(vault)
+
+    for i in range(10):
+        write_wiki_page(
+            vault,
+            "concept",
+            f"topic-{i:02d}",
+            PageFrontmatter(
+                type="concept",
+                title=f"Distributed KV Topic {i}",
+                summary=f"Notes on serving optimization #{i}.",
+                sources=["raw/papers/demo.md"],
+            ),
+            f"# Topic {i}\n\nDetails about KV cache offloading and token budget #{i}.\n",
+        )
+    rebuild_index_md(vault)
+    store = WikiStore(vault)
+    assert store.ensure_fresh() is True
+    # Unchanged vault should NOT rebuild
+    assert store.ensure_fresh() is False
+
+    # Count actual disk reads during retrieve_pages with max_pages=3
+    orig_read = retrieval_mod.read_wiki_page
+    reads: list[Path] = []
+
+    def _counting_read(vp: Path, md_path: Path):
+        reads.append(md_path)
+        return orig_read(vp, md_path)
+
+    monkeypatch.setattr(retrieval_mod, "read_wiki_page", _counting_read)
+    ret = retrieve_pages(vault, cfg, "KV cache offloading", max_pages=3, use_index_router=False)
+    assert len(ret.pages) == 3
+    assert len(reads) == 3  # Only read Top-3 files, NOT all 10!
+
+    # Manual edit in Obsidian invalidates stat fingerprint cleanly
+    edited = vault / "wiki" / "concepts" / "topic-09.md"
+    edited.write_text(edited.read_text(encoding="utf-8") + "\nUniqueManualKeywordXYZ\n", encoding="utf-8")
+    assert store.ensure_fresh() is True
+    hits = store.search("UniqueManualKeywordXYZ", limit=3)
+    assert hits and hits[0].slug == "topic-09"
+
+    # Streaming query callback test
+    class _StreamFakeLLM(BaseLLMClient):
+        model_name = "fake-stream"
+
+        def generate_text(self, system: str, user: str) -> tuple[str, LLMUsage]:
+            return "full answer", LLMUsage(total_tokens=15)
+
+        def generate_text_stream(self, system: str, user: str, *, on_chunk=None) -> tuple[str, LLMUsage]:
+            for part in ("第一段 ", "第二段"):
+                if on_chunk:
+                    on_chunk(part)
+            return "第一段 第二段", LLMUsage(prompt_tokens=10, cache_hit_tokens=8, completion_tokens=5, total_tokens=15)
+
+        def generate_json(self, system: str, user: str, schema: type[T]) -> tuple[T, LLMUsage]:
+            raise AssertionError("Should not route in fast mode")
+
+    received: list[str] = []
+    qres = answer_query(
+        vault,
+        cfg,
+        "KV cache",
+        fast=True,
+        stream=True,
+        on_chunk=received.append,
+        llm_client=_StreamFakeLLM(),
+    )
+    assert received == ["第一段 ", "第二段"]
+    assert qres.answer == "第一段 第二段"
+    assert qres.usage.cache_hit_tokens == 8

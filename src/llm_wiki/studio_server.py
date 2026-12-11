@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from llm_wiki.config import load_config
 from llm_wiki.inbox import promote_radar_items, pull_gdocs_inbox, stage_inbox_item
 from llm_wiki.radar import RadarStore, fetch_daily_radar, load_radar_config
-from llm_wiki.wechat import load_wechat_session, sync_wechat_messages
+from llm_wiki.wechat import listen_wechat_forever, load_wechat_session, sync_wechat_messages
 
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 _ALLOWED_ORIGINS_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -80,6 +80,7 @@ def create_studio_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     trace_limit: int = 120,
+    wechat_listen: bool = False,
 ) -> http.server.ThreadingHTTPServer:
     """Create a local-only HTTP server serving static Studio files plus /api/radar/* endpoints."""
     from llm_wiki.site_builder import build_editorial_site
@@ -87,9 +88,37 @@ def create_studio_server(
     vault = vault_path.expanduser().resolve()
     sdir = site_dir.expanduser().resolve()
     job_state = StudioJobState()
+    build_lock = threading.Lock()
+    stop_event = threading.Event()
+    wechat_listener_active = False
 
     def _rebuild_site() -> None:
-        build_editorial_site(vault, out_dir=sdir, trace_limit=trace_limit)
+        with build_lock:
+            build_editorial_site(vault, out_dir=sdir, trace_limit=trace_limit)
+
+    if wechat_listen and load_wechat_session(vault) is not None:
+        wechat_listener_active = True
+
+        def _bg_wechat_listener() -> None:
+            try:
+                cfg = load_config(vault)
+                listen_wechat_forever(
+                    vault,
+                    cfg,
+                    auto_compile=False,
+                    stop_event=stop_event,
+                    on_item_processed=lambda it, ok: (
+                        _rebuild_site(),
+                        job_state.finish(
+                            f"微信实时同步：{it.title}" + ("（已自动编译）" if ok else "（已入 Radar 待审）"),
+                            results=[{"id": it.id, "title": it.title, "ok": True, "slug": it.ingested_slug}],
+                        ),
+                    ),
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_wechat_listener, daemon=True, name="wechat-clawbot-listener").start()
 
     class StudioRequestHandler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -140,6 +169,7 @@ def create_studio_server(
                         "vault_name": cfg.vault.name,
                         "has_gdocs_inbox": bool(rcfg.gdocs_inbox_id.strip()),
                         "has_wechat_session": load_wechat_session(vault) is not None,
+                        "wechat_listening": wechat_listener_active,
                         "job": job_state.snapshot(),
                     },
                 )
@@ -335,6 +365,20 @@ def create_studio_server(
                 return
 
             if parsed.path == "/api/inbox/pull-wechat":
+                if wechat_listener_active:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "already_listening": True,
+                            "job": {
+                                **job_state.snapshot(),
+                                "status": "done",
+                                "message": "微信实时监听运行中：手机转发后几秒内自动同步并回复，无需手动拉取。",
+                            },
+                        },
+                    )
+                    return
                 compile_now = bool(body.get("compile_now", False))
                 if not job_state.try_start("wechat", "正在拉取微信 ClawBot 转发消息（含截图 deepseek-flash 识图）…", total=1):
                     self._send_json(
@@ -368,4 +412,12 @@ def create_studio_server(
 
             self._send_json(404, {"ok": False, "error": "Unknown API endpoint"})
 
-    return http.server.ThreadingHTTPServer((host, port), StudioRequestHandler)
+    httpd = http.server.ThreadingHTTPServer((host, port), StudioRequestHandler)
+    orig_close = httpd.server_close
+
+    def _close_with_stop() -> None:
+        stop_event.set()
+        orig_close()
+
+    httpd.server_close = _close_with_stop  # type: ignore[method-assign]
+    return httpd

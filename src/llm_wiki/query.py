@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from typing import Callable
 
 from llm_wiki.config import WikiConfig
 from llm_wiki.llm import create_llm_client
@@ -95,6 +96,9 @@ def answer_query(
     max_pages: int | None = None,
     save: bool = False,
     fast: bool = False,
+    stream: bool = False,
+    on_chunk: Callable[[str], None] | None = None,
+    on_retrieved: Callable[[list[WikiPage], str, str], None] | None = None,
     llm_client: BaseLLMClient | None = None,
 ) -> QueryResult:
     """Answer a question using Index-First + local search complement and optionally save synthesis."""
@@ -122,6 +126,9 @@ def answer_query(
                 route_mode=ret.route_mode,
             )
 
+        if on_retrieved is not None:
+            on_retrieved(pages, ret.route_mode, ret.intent)
+
         index_path = vault_path / "wiki" / "index.md"
         index_snippet = ""
         if index_path.is_file():
@@ -138,7 +145,12 @@ def answer_query(
             f"---\n\n## User Question\n\n{question}"
         )
 
-        answer, ans_usage = client.generate_text(QUERY_SYSTEM_PROMPT, user_prompt)
+        if stream or on_chunk is not None:
+            answer, ans_usage = client.generate_text_stream(
+                QUERY_SYSTEM_PROMPT, user_prompt, on_chunk=on_chunk
+            )
+        else:
+            answer, ans_usage = client.generate_text(QUERY_SYSTEM_PROMPT, user_prompt)
 
     total_usage = LLMUsage(
         prompt_tokens=ret.usage.prompt_tokens + ans_usage.prompt_tokens,

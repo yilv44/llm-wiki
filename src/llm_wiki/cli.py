@@ -417,24 +417,63 @@ def query(
     question: Annotated[str, typer.Argument(help="Question to answer using your personal wiki.")],
     max_pages: Annotated[Optional[int], typer.Option("--max-pages", "-k", help="Max wiki pages to load.")] = None,
     fast: Annotated[bool, typer.Option("--fast", help="Skip Index-First LLM routing and use pure local FTS5/qmd.")] = False,
+    stream: Annotated[bool, typer.Option("--stream/--no-stream", help="Stream answer tokens live as they arrive.")] = True,
     save: Annotated[bool, typer.Option("--save", help="Save the synthesis back into wiki/synthesis/.")] = False,
     vault: VaultOpt = None,
 ) -> None:
     """Query your LLM Wiki with Index-First routing + local search complement."""
+    import sys as _sys
+
     vp = _ensure_vault_exists(vault)
     cfg = load_config(vp)
-    with console.status(f"Routing & synthesizing with {cfg.llm.model}..."):
-        res = answer_query(vp, cfg, question, max_pages=max_pages, save=save, fast=fast)
 
-    pages_list = ", ".join(escape(f"[[{p.slug}]]") for p in res.pages_used)
-    console.print(
-        Panel(
-            Markdown(res.answer),
-            title=f"Answer [{res.route_mode}] ({len(res.pages_used)} pages: {pages_list})",
+    if stream:
+        header_printed = False
+
+        def _on_retrieved(pages_used, route_mode: str, intent: str) -> None:
+            nonlocal header_printed
+            pages_list = ", ".join(escape(f"[[{p.slug}]]") for p in pages_used)
+            console.print(f"[cyan bold]Answer [{route_mode}][/cyan bold] [dim]({len(pages_used)} pages: {pages_list})[/dim]\n")
+            header_printed = True
+
+        def _on_chunk(chunk: str) -> None:
+            _sys.stdout.write(chunk)
+            _sys.stdout.flush()
+
+        res = answer_query(
+            vp,
+            cfg,
+            question,
+            max_pages=max_pages,
+            save=save,
+            fast=fast,
+            stream=True,
+            on_chunk=_on_chunk,
+            on_retrieved=_on_retrieved,
         )
-    )
+        if header_printed:
+            _sys.stdout.write("\n\n")
+            _sys.stdout.flush()
+        else:
+            console.print(res.answer)
+    else:
+        with console.status(f"Routing & synthesizing with {cfg.llm.model}..."):
+            res = answer_query(vp, cfg, question, max_pages=max_pages, save=save, fast=fast, stream=False)
+        pages_list = ", ".join(escape(f"[[{p.slug}]]") for p in res.pages_used)
+        console.print(
+            Panel(
+                Markdown(res.answer),
+                title=f"Answer [{res.route_mode}] ({len(res.pages_used)} pages: {pages_list})",
+            )
+        )
+
     if res.usage.total_tokens:
-        console.print(f"[dim]Tokens used: {res.usage.total_tokens:,} (intent={res.intent})[/dim]")
+        cache_pct = (
+            f", cache={res.usage.cache_hit_tokens / res.usage.prompt_tokens * 100:.1f}%"
+            if res.usage.prompt_tokens
+            else ""
+        )
+        console.print(f"[dim]Tokens used: {res.usage.total_tokens:,} (intent={res.intent}{cache_pct})[/dim]")
     if res.saved_rel_path:
         console.print(f"[green]Saved synthesis to:[/green] `{res.saved_rel_path}`")
 
@@ -825,6 +864,10 @@ def site_serve(
         bool,
         typer.Option("--open/--no-open", help="Open local URL in browser."),
     ] = True,
+    wechat_listen: Annotated[
+        bool,
+        typer.Option("--wechat-listen/--no-wechat-listen", help="Enable background real-time WeChat ClawBot listener when logged in."),
+    ] = True,
     vault: VaultOpt = None,
 ) -> None:
     """Build the Editorial Research Studio site and serve it with local interactive Radar/Inbox actions."""
@@ -842,12 +885,15 @@ def site_serve(
         host=host,
         port=port,
         trace_limit=trace_limit,
+        wechat_listen=wechat_listen,
     )
+    wechat_active = wechat_listen and (load_wechat_session(vp) is not None)
+    wechat_line = "\n[green]WeChat ClawBot real-time listener active[/green] (instant replies & live Radar sync)." if wechat_active else ""
     console.print(
         Panel.fit(
             f"[green]Serving Editorial Research Studio at:[/green] [bold]{url}[/bold]\n"
             f"Directory: `{site_dir}` ({page_cnt} pages, {span_cnt} trace spans)\n"
-            f"Interactive API enabled on local loopback (Radar fetch / Promote / Inbox add).\n"
+            f"Interactive API enabled on local loopback (Radar fetch / Promote / Inbox add).{wechat_line}\n"
             f"Press [bold]Ctrl+C[/bold] to stop.",
             title="wiki site serve",
         )
