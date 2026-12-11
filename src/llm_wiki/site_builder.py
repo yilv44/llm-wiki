@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_wiki.config import load_config
+from llm_wiki.radar import RadarStore
 from llm_wiki.store import WikiStore
 from llm_wiki.tracing import TraceStore
 from llm_wiki.vault import list_raw_files, list_wiki_pages
@@ -1022,6 +1023,170 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
   .cmd-item:hover, .cmd-item.selected { background: var(--bg-subtle); }
   .cmd-item-title { font-size: 13.5px; font-weight: 500; color: var(--ink); }
   .cmd-item-sub { font-size: 12px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 460px; }
+
+  /* Radar & Inbox Review Workbench */
+  .radar-top-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .radar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .studio-btn {
+    padding: 7px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.14s;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .studio-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); background: var(--bg-subtle); }
+  .studio-btn.primary { background: var(--accent); border-color: var(--accent); color: #FAF8F4; }
+  .studio-btn.primary:hover:not(:disabled) { filter: brightness(0.95); color: #FAF8F4; }
+  .studio-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+  .mode-pill {
+    font-size: 11px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--ink-muted);
+  }
+  .mode-pill.live { border-color: var(--sage); background: var(--sage-soft); color: var(--sage); font-weight: 500; }
+  .radar-banner {
+    display: none;
+    margin-bottom: 16px;
+    padding: 12px 16px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 13px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .radar-banner.show { display: flex; }
+  .radar-banner.running { border-color: var(--accent); background: var(--accent-soft); }
+  .radar-banner.done { border-color: var(--sage); background: var(--sage-soft); }
+  .radar-banner.error { border-color: var(--rust); background: var(--rust-soft); }
+  .inbox-composer {
+    display: none;
+    margin-bottom: 18px;
+    padding: 16px 18px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: var(--shadow-sm);
+  }
+  .inbox-composer.open { display: block; }
+  .inbox-textarea {
+    width: 100%;
+    min-height: 92px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.55;
+    resize: vertical;
+    outline: none;
+  }
+  .inbox-textarea:focus { border-color: var(--accent); }
+  .radar-list { display: flex; flex-direction: column; gap: 12px; }
+  .radar-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    display: flex;
+    gap: 14px;
+    align-items: flex-start;
+    transition: border-color 0.14s, box-shadow 0.14s;
+  }
+  .radar-card:hover { border-color: var(--ink-faint); box-shadow: var(--shadow-sm); }
+  .radar-card.selected { border-color: var(--accent); background: var(--bg-subtle); }
+  .radar-card.ingested { border-left: 3px solid var(--sage); }
+  .radar-card.dismissed { opacity: 0.58; }
+  .radar-check { margin-top: 4px; width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; flex-shrink: 0; }
+  .radar-card-body { flex: 1; min-width: 0; }
+  .radar-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .radar-score {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--bg-subtle);
+    color: var(--ink-secondary);
+  }
+  .radar-score.high { background: var(--accent-soft); color: var(--accent); }
+  .radar-score.mid { background: var(--sage-soft); color: var(--sage); }
+  .radar-cat {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    color: var(--ink-secondary);
+    border: 1px solid var(--border-subtle);
+  }
+  .radar-cat.sig-high { background: var(--ochre-soft); color: var(--ochre); border-color: transparent; font-weight: 500; }
+  .radar-cat.origin-gdocs, .radar-cat.origin-inbox, .radar-cat.origin-chat {
+    background: var(--plum-soft);
+    color: var(--plum);
+    border-color: transparent;
+    font-weight: 500;
+  }
+  .radar-title {
+    display: block;
+    font-size: 15.5px;
+    font-weight: 600;
+    color: var(--ink);
+    text-decoration: none;
+    line-height: 1.4;
+    margin-bottom: 6px;
+  }
+  .radar-title:hover { color: var(--accent); }
+  .radar-summary { font-size: 13.5px; color: var(--ink-secondary); margin: 0 0 6px; line-height: 1.6; }
+  .radar-why {
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    background: var(--bg);
+    border-left: 2px solid var(--border);
+    padding: 5px 10px;
+    border-radius: 0 6px 6px 0;
+    margin: 6px 0 8px;
+  }
+  .radar-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .radar-meta { font-size: 12px; color: var(--ink-muted); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .radar-rel-pill {
+    font-size: 11.5px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 2px 8px;
+    border-radius: 999px;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .radar-rel-pill:hover { filter: brightness(0.95); }
+  .radar-empty {
+    padding: 48px 24px;
+    text-align: center;
+    background: var(--surface);
+    border: 1px dashed var(--border);
+    border-radius: 12px;
+    color: var(--ink-muted);
+  }
 </style>
 </head>
 <body>
@@ -1035,6 +1200,7 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
 
   <nav class="nav-tabs" id="main-tabs">
     <button class="nav-tab active" data-view="wiki">Knowledge <span class="nav-count" id="cnt-wiki"></span></button>
+    <button class="nav-tab" data-view="radar" id="tab-radar">Radar <span class="nav-count" id="cnt-radar"></span></button>
     <button class="nav-tab" data-view="chronicle" id="tab-chronicle">Chronicle <span class="nav-count" id="cnt-chronicle"></span></button>
     <button class="nav-tab" data-view="atlas">Atlas</button>
     <button class="nav-tab" data-view="traces">Traces <span class="nav-count" id="cnt-traces"></span></button>
@@ -1127,6 +1293,8 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
         <button class="filter-pill" data-op="query">query</button>
         <button class="filter-pill" data-op="project-plan">project-plan</button>
         <button class="filter-pill" data-op="project-compile">project-compile</button>
+        <button class="filter-pill" data-op="radar">radar</button>
+        <button class="filter-pill" data-op="inbox">inbox</button>
         <button class="filter-pill" data-op="lint">lint</button>
       </div>
       <select class="clean-select" id="trace-status-sel">
@@ -1155,6 +1323,73 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
         <tbody id="trace-tbody"></tbody>
       </table>
     </div>
+  </div>
+</section>
+
+<!-- VIEW 5: Daily Radar & Inbox Review Workbench -->
+<section class="view-section" id="view-radar">
+  <div class="container-wide">
+    <div class="radar-top-row">
+      <div class="section-hero" style="margin-bottom:0;">
+        <h1>Daily Radar &amp; Inbox</h1>
+        <p>工业界 AI Infra · Agentic RL · 技术工程与 AI 动态每日候选池，以及 Google 文档 / 随手投喂的一手溯源审核台。</p>
+      </div>
+      <div class="radar-actions">
+        <span class="mode-pill" id="radar-mode-pill">静态只读（运行 wiki site serve 开启网页编译）</span>
+        <button class="studio-btn" id="btn-radar-fetch" disabled>↻ 抓取今日雷达</button>
+        <button class="studio-btn" id="btn-pull-wechat" disabled>↓ 同步微信</button>
+        <button class="studio-btn" id="btn-pull-gdoc" disabled>↓ 同步 Google 文档</button>
+        <button class="studio-btn" id="btn-toggle-inbox" disabled>＋ 投喂链接 / 文章</button>
+        <button class="studio-btn primary" id="btn-radar-promote" disabled>编译选中项 (0)</button>
+        <button class="studio-btn" id="btn-radar-dismiss" disabled>忽略选中</button>
+      </div>
+    </div>
+
+    <div class="radar-banner" id="radar-job-banner">
+      <div id="radar-job-text"></div>
+      <div id="radar-job-links" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
+    </div>
+
+    <div class="inbox-composer" id="inbox-composer">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;">
+        <strong style="font-size:13.5px;">随手投喂（支持任意链接、公众号正文摘录或截图识别文本，自动溯源一手论文 / GitHub）</strong>
+        <button class="studio-btn" id="btn-close-inbox" style="padding:3px 9px;">收起</button>
+      </div>
+      <input type="text" class="clean-input" id="inbox-title-input" placeholder="可选标题提示（留空自动识别）…" style="width:100%;margin-bottom:8px;" />
+      <textarea class="inbox-textarea" id="inbox-text-input" placeholder="粘贴文章链接、公众号片段、论文标题/arXiv 号或随手笔记…"></textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:12px;flex-wrap:wrap;">
+        <label style="font-size:12.5px;color:var(--ink-secondary);display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="inbox-compile-now" /> 溯源后直接编译入正式 Wiki（不勾则先加入候选池）
+        </label>
+        <button class="studio-btn primary" id="btn-inbox-submit">提交溯源</button>
+      </div>
+    </div>
+
+    <div class="trace-toolbar">
+      <div class="filter-pills" id="radar-cat-pills">
+        <button class="filter-pill active" data-cat="all">All</button>
+        <button class="filter-pill" data-cat="ai_infra">AI Infra</button>
+        <button class="filter-pill" data-cat="agentic_rl">Agentic RL</button>
+        <button class="filter-pill" data-cat="tech_blog">Tech Blog</button>
+        <button class="filter-pill" data-cat="industry_news">Industry News</button>
+        <button class="filter-pill" data-cat="paper">Paper</button>
+        <button class="filter-pill" data-cat="inbox">Inbox / GDocs</button>
+      </div>
+      <select class="clean-select" id="radar-date-sel">
+        <option value="all">Date: All Recent</option>
+      </select>
+      <select class="clean-select" id="radar-status-sel">
+        <option value="pending">Status: Pending</option>
+        <option value="all">Status: All</option>
+        <option value="ingested">Status: Ingested</option>
+        <option value="dismissed">Status: Dismissed</option>
+        <option value="error">Status: Error</option>
+      </select>
+      <input type="search" class="clean-input" id="radar-search" placeholder="搜索标题、摘要、标签或来源…" style="flex:1;min-width:200px;" />
+      <button class="studio-btn" id="btn-radar-sel-all" style="padding:5px 10px;">全选当前</button>
+    </div>
+
+    <div class="radar-list" id="radar-list"></div>
   </div>
 </section>
 
@@ -1218,9 +1453,10 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.0/dist/mermaid.min.js"></script>
 <script>
 (() => {
-  const DATA = window.__WIKI_STUDIO_DATA__ || { pages: [], graph: { nodes: [], edges: [] }, spans: [] };
+  const DATA = window.__WIKI_STUDIO_DATA__ || { pages: [], graph: { nodes: [], edges: [] }, spans: [], radar: [] };
   const PAGES = DATA.pages || [];
   const SPANS = DATA.spans || [];
+  let RADAR_ITEMS = DATA.radar || [];
   const PAGE_MAP = new Map(PAGES.map(p => [p.slug.toLowerCase(), p]));
   // Also index by title
   PAGES.forEach(p => {
@@ -1242,6 +1478,11 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
   document.getElementById("brand-stats").textContent = `${PAGES.length} pages · ${DATA.raw_count || 0} raw sources`;
   document.getElementById("cnt-wiki").textContent = PAGES.length;
   document.getElementById("cnt-traces").textContent = SPANS.length;
+  const updateRadarBadge = () => {
+    const pendingCnt = RADAR_ITEMS.filter(x => x.status === "pending").length;
+    document.getElementById("cnt-radar").textContent = pendingCnt || RADAR_ITEMS.length;
+  };
+  updateRadarBadge();
 
   const projectPages = PAGES.filter(p => p.type === "project");
   if (projectPages.length === 0) {
@@ -2127,12 +2368,348 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
     document.getElementById("trace-drawer").classList.remove("open");
   }
 
+  // Radar & Inbox Review Workbench
+  let radarCat = "all";
+  let radarDate = "all";
+  let radarStatus = "pending";
+  let radarKw = "";
+  let interactiveMode = false;
+  let hasGdocsInbox = false;
+  let hasWechatSession = false;
+  let radarPollTimer = null;
+  const radarSelected = new Set();
+
+  const RADAR_CAT_LABELS = {
+    ai_infra: "AI Infra",
+    agentic_rl: "Agentic RL",
+    tech_blog: "Tech Blog",
+    industry_news: "Industry News",
+    paper: "Paper",
+    inbox: "Inbox",
+  };
+
+  function populateRadarDates() {
+    const sel = document.getElementById("radar-date-sel");
+    const prev = sel.value || "all";
+    const dates = [...new Set(RADAR_ITEMS.map(x => x.date).filter(Boolean))].sort().reverse();
+    sel.innerHTML = `<option value="all">Date: All Recent (${dates.length}d)</option>` +
+      dates.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join("");
+    sel.value = dates.includes(prev) ? prev : "all";
+    radarDate = sel.value;
+  }
+
+  function filteredRadarItems() {
+    return RADAR_ITEMS.filter(it => {
+      if (radarDate !== "all" && it.date !== radarDate) return false;
+      if (radarStatus !== "all" && it.status !== radarStatus) return false;
+      if (radarCat === "inbox") {
+        if (!["inbox", "gdocs", "chat"].includes(it.origin) && it.category !== "inbox") return false;
+      } else if (radarCat !== "all" && it.category !== radarCat) {
+        return false;
+      }
+      if (radarKw) {
+        const hay = [it.title, it.summary_zh, it.why_it_matters, it.source_name, (it.tags || []).join(" "), it.url, it.primary_url].join(" ").toLowerCase();
+        if (!hay.includes(radarKw)) return false;
+      }
+      return true;
+    });
+  }
+
+  function updateRadarActionButtons() {
+    const cnt = radarSelected.size;
+    const promoteBtn = document.getElementById("btn-radar-promote");
+    const dismissBtn = document.getElementById("btn-radar-dismiss");
+    const fetchBtn = document.getElementById("btn-radar-fetch");
+    const wechatBtn = document.getElementById("btn-pull-wechat");
+    const gdocBtn = document.getElementById("btn-pull-gdoc");
+    const inboxBtn = document.getElementById("btn-toggle-inbox");
+    promoteBtn.textContent = `编译选中项 (${cnt})`;
+    fetchBtn.disabled = !interactiveMode;
+    wechatBtn.disabled = !interactiveMode || !hasWechatSession;
+    wechatBtn.title = hasWechatSession ? "拉取微信 ClawBot 未读转发与截图" : "请先运行 uv run wiki wechat login 扫码绑定";
+    gdocBtn.disabled = !interactiveMode;
+    inboxBtn.disabled = !interactiveMode;
+    promoteBtn.disabled = !interactiveMode || cnt === 0;
+    dismissBtn.disabled = !interactiveMode || cnt === 0;
+  }
+
+  function renderRadar() {
+    populateRadarDates();
+    updateRadarBadge();
+    updateRadarActionButtons();
+
+    const listEl = document.getElementById("radar-list");
+    const rows = filteredRadarItems();
+    if (!rows.length) {
+      listEl.innerHTML = `<div class="radar-empty">
+        <div style="font-size:15px;font-weight:500;color:var(--ink);margin-bottom:6px;">当前筛选下暂无候选条目</div>
+        <div style="font-size:12.5px;">点击右上角 <strong>抓取今日雷达</strong>，或在终端运行 <code>uv run wiki radar fetch</code> / <code>wiki inbox add</code>。</div>
+      </div>`;
+      return;
+    }
+
+    listEl.innerHTML = rows.map(it => {
+      const checked = radarSelected.has(it.id);
+      const scoreVal = Number(it.score || 0);
+      const scoreCls = scoreVal >= 8.0 ? "high" : (scoreVal >= 6.5 ? "mid" : "");
+      const scoreTxt = scoreVal > 0 ? scoreVal.toFixed(1) : "NEW";
+      const targetUrl = it.primary_url || it.url || "";
+      const hasResolvedPrimary = it.primary_url && it.url && it.primary_url !== it.url;
+      const sigBadge = it.industry_signal === "high"
+        ? `<span class="radar-cat sig-high">工业界强信号</span>`
+        : (it.industry_signal === "low" ? `<span class="radar-cat">偏学术</span>` : "");
+      const originBadge = it.origin && it.origin !== "radar"
+        ? `<span class="radar-cat origin-${esc(it.origin)}">${esc(it.origin === "gdocs" ? "Google Docs" : it.origin.toUpperCase())}</span>`
+        : "";
+      const relPills = (it.related_slugs || []).map(s => {
+        const found = resolveSlug(s);
+        return `<a class="radar-rel-pill" data-slug="${esc(found ? found.slug : s)}">[[${esc(found ? found.title : s)}]]</a>`;
+      }).join("");
+      const statusControls = it.status === "ingested" && it.ingested_slug
+        ? `<button class="studio-btn" data-open-slug="${esc(it.ingested_slug)}" style="border-color:var(--sage);color:var(--sage);">打开 Wiki 页 →</button>`
+        : (it.status === "dismissed" && interactiveMode
+            ? `<button class="studio-btn" data-restore-id="${esc(it.id)}">恢复待审</button>`
+            : (interactiveMode
+                ? `<button class="studio-btn" data-promote-one="${esc(it.id)}">单独编译</button>`
+                : ""));
+
+      return `<div class="radar-card ${checked ? "selected" : ""} ${esc(it.status)}" data-id="${esc(it.id)}">
+        <input type="checkbox" class="radar-check" data-check-id="${esc(it.id)}" ${checked ? "checked" : ""} ${it.status === "ingested" ? "disabled" : ""} />
+        <div class="radar-card-body">
+          <div class="radar-card-head">
+            <span class="radar-score ${scoreCls}">${scoreTxt}</span>
+            <span class="radar-cat">${esc(RADAR_CAT_LABELS[it.category] || it.category)}</span>
+            ${sigBadge}
+            ${originBadge}
+            <span class="mono" style="font-size:11px;color:var(--ink-faint);">${esc(it.id)}</span>
+            ${it.status === "ingested" ? `<span class="radar-cat" style="background:var(--sage-soft);color:var(--sage);border-color:transparent;">✓ 已入库</span>` : ""}
+            ${it.status === "error" ? `<span class="radar-cat" style="background:var(--rust-soft);color:var(--rust);border-color:transparent;">出错: ${esc(it.error_msg || "")}</span>` : ""}
+          </div>
+          ${targetUrl
+            ? `<a class="radar-title" href="${esc(targetUrl)}" target="_blank" rel="noopener">${esc(it.title)}</a>`
+            : `<div class="radar-title">${esc(it.title)}</div>`}
+          ${it.summary_zh ? `<p class="radar-summary">${esc(it.summary_zh)}</p>` : (it.raw_snippet ? `<p class="radar-summary" style="color:var(--ink-muted);">${esc(it.raw_snippet.slice(0, 220))}</p>` : "")}
+          ${it.why_it_matters ? `<div class="radar-why">工程/行业价值：${esc(it.why_it_matters)}</div>` : ""}
+          ${hasResolvedPrimary ? `<div style="font-size:12px;color:var(--sage);margin-bottom:6px;">一手溯源：<a href="${esc(it.primary_url)}" target="_blank" rel="noopener" style="color:var(--sage);">${esc(it.primary_url)}</a> <span style="color:var(--ink-faint);">（原入口：${esc(it.url)}）</span></div>` : ""}
+          <div class="radar-footer">
+            <div class="radar-meta">
+              <span>${esc(it.source_name || it.origin)}</span>
+              <span>${esc(it.published || it.date)}</span>
+              ${(it.tags || []).slice(0, 4).map(t => `<span class="tag">#${esc(t)}</span>`).join("")}
+              ${relPills}
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;">${statusControls}</div>
+          </div>
+        </div>
+      </div>`;
+    }).join("");
+
+    listEl.querySelectorAll("[data-check-id]").forEach(cb => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) radarSelected.add(cb.dataset.checkId);
+        else radarSelected.delete(cb.dataset.checkId);
+        cb.closest(".radar-card")?.classList.toggle("selected", cb.checked);
+        updateRadarActionButtons();
+      });
+    });
+    listEl.querySelectorAll(".radar-rel-pill[data-slug]").forEach(el => {
+      el.addEventListener("click", e => { e.preventDefault(); navigateToPage(el.dataset.slug); });
+    });
+    listEl.querySelectorAll("[data-open-slug]").forEach(btn => {
+      btn.addEventListener("click", () => navigateToPage(btn.dataset.openSlug));
+    });
+    listEl.querySelectorAll("[data-promote-one]").forEach(btn => {
+      btn.addEventListener("click", () => triggerRadarPromote([btn.dataset.promoteOne]));
+    });
+    listEl.querySelectorAll("[data-restore-id]").forEach(btn => {
+      btn.addEventListener("click", () => triggerRadarRestore([btn.dataset.restoreId]));
+    });
+  }
+
+  function showRadarBanner(job) {
+    const banner = document.getElementById("radar-job-banner");
+    const txt = document.getElementById("radar-job-text");
+    const links = document.getElementById("radar-job-links");
+    if (!job || job.status === "idle") {
+      banner.className = "radar-banner";
+      return;
+    }
+    banner.className = `radar-banner show ${job.status}`;
+    const prog = job.total > 0 && job.status === "running" ? ` (${job.current}/${job.total})` : "";
+    txt.textContent = `${job.message || job.status}${prog}`;
+    const okResults = (job.results || []).filter(r => r.ok && r.slug);
+    links.innerHTML = okResults.map(r =>
+      `<a class="studio-btn" href="#/page/${encodeURIComponent(r.slug)}" style="text-decoration:none;">查看 ${esc(r.slug)} →</a>`
+    ).join("") + (job.status === "done"
+      ? `<button class="studio-btn primary" id="btn-banner-reload">刷新页面加载最新 Wiki</button>`
+      : "");
+    const reloadBtn = document.getElementById("btn-banner-reload");
+    if (reloadBtn) {
+      reloadBtn.addEventListener("click", () => {
+        location.hash = "#/radar";
+        location.reload();
+      });
+    }
+  }
+
+  async function refreshRadarFromApi() {
+    if (!interactiveMode) return;
+    try {
+      const r = await fetch("/api/radar", { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      if (Array.isArray(data.items)) {
+        RADAR_ITEMS = data.items;
+        renderRadar();
+      }
+      if (data.job) showRadarBanner(data.job);
+    } catch (_) {}
+  }
+
+  function startJobPolling() {
+    if (radarPollTimer) clearInterval(radarPollTimer);
+    radarPollTimer = setInterval(async () => {
+      try {
+        const r = await fetch("/api/job", { cache: "no-store" });
+        if (!r.ok) return;
+        const data = await r.json();
+        showRadarBanner(data.job);
+        if (data.job && data.job.status !== "running") {
+          clearInterval(radarPollTimer);
+          radarPollTimer = null;
+          radarSelected.clear();
+          await refreshRadarFromApi();
+        }
+      } catch (_) {}
+    }, 1400);
+  }
+
+  async function triggerRadarFetch() {
+    const r = await fetch("/api/radar/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ use_llm: true }),
+    });
+    const data = await r.json();
+    if (data.job) showRadarBanner(data.job);
+    if (r.ok) startJobPolling();
+  }
+
+  async function triggerRadarPromote(ids) {
+    if (!ids.length) return;
+    const r = await fetch("/api/radar/promote", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    const data = await r.json();
+    if (data.job) showRadarBanner(data.job);
+    if (r.ok) startJobPolling();
+  }
+
+  async function triggerRadarDismiss(ids) {
+    if (!ids.length) return;
+    const r = await fetch("/api/radar/dismiss", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    if (r.ok) {
+      ids.forEach(id => radarSelected.delete(id));
+      await refreshRadarFromApi();
+    }
+  }
+
+  async function triggerRadarRestore(ids) {
+    const r = await fetch("/api/radar/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    if (r.ok) await refreshRadarFromApi();
+  }
+
+  async function triggerInboxSubmit() {
+    const text = document.getElementById("inbox-text-input").value.trim();
+    const title = document.getElementById("inbox-title-input").value.trim();
+    const compileNow = document.getElementById("inbox-compile-now").checked;
+    if (!text) return;
+    const r = await fetch("/api/inbox/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, title, compile_now: compileNow }),
+    });
+    const data = await r.json();
+    if (data.job) showRadarBanner(data.job);
+    if (r.ok) {
+      document.getElementById("inbox-text-input").value = "";
+      document.getElementById("inbox-title-input").value = "";
+      document.getElementById("inbox-composer").classList.remove("open");
+      startJobPolling();
+    }
+  }
+
+  async function triggerPullWechat() {
+    const r = await fetch("/api/inbox/pull-wechat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await r.json();
+    if (data.job) showRadarBanner(data.job);
+    if (r.ok) startJobPolling();
+  }
+
+  async function triggerPullGdoc() {
+    let docUrl = "";
+    if (!hasGdocsInbox) {
+      const entered = window.prompt("粘贴你的 Google 文档收件箱链接（首次配置后会自动保存到本地 radar.toml）：", "");
+      if (!entered || !entered.trim()) return;
+      docUrl = entered.trim();
+    }
+    const r = await fetch("/api/inbox/pull-gdoc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_url: docUrl }),
+    });
+    const data = await r.json();
+    if (data.job) showRadarBanner(data.job);
+    if (r.ok) {
+      if (docUrl) hasGdocsInbox = true;
+      startJobPolling();
+    }
+  }
+
+  async function probeInteractiveServer() {
+    if (!location.protocol.startsWith("http")) return;
+    try {
+      const r = await fetch("/api/health", { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      if (data && data.interactive) {
+        interactiveMode = true;
+        hasGdocsInbox = Boolean(data.has_gdocs_inbox);
+        hasWechatSession = Boolean(data.has_wechat_session);
+        const pill = document.getElementById("radar-mode-pill");
+        pill.textContent = "● 本地交互已就绪";
+        pill.classList.add("live");
+        updateRadarActionButtons();
+        if (data.job && data.job.status === "running") {
+          showRadarBanner(data.job);
+          startJobPolling();
+        }
+        if (currentView === "radar") renderRadar();
+      }
+    } catch (_) {}
+  }
+
   // Navigation & View Switching
   function switchView(view) {
     currentView = view;
     document.querySelectorAll("#main-tabs .nav-tab").forEach(b => b.classList.toggle("active", b.dataset.view === view));
     document.querySelectorAll(".view-section").forEach(s => s.classList.toggle("active", s.id === `view-${view}`));
-    if (view === "chronicle") renderChronicle();
+    if (view === "radar") renderRadar();
+    else if (view === "chronicle") renderChronicle();
     else if (view === "atlas") initFullAtlas();
     else if (view === "traces") renderTraces();
     else if (view === "wiki" && currentSlug) renderArticle(currentSlug);
@@ -2230,6 +2807,37 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
   document.getElementById("trace-status-sel").addEventListener("change", e => { traceStatus = e.target.value; renderTraces(); });
   document.getElementById("trace-search").addEventListener("input", e => { traceKw = e.target.value.trim().toLowerCase(); renderTraces(); });
 
+  // Radar & Inbox bindings
+  document.querySelectorAll("#radar-cat-pills .filter-pill").forEach(b => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#radar-cat-pills .filter-pill").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      radarCat = b.dataset.cat || "all";
+      renderRadar();
+    });
+  });
+  document.getElementById("radar-date-sel").addEventListener("change", e => { radarDate = e.target.value; renderRadar(); });
+  document.getElementById("radar-status-sel").addEventListener("change", e => { radarStatus = e.target.value; renderRadar(); });
+  document.getElementById("radar-search").addEventListener("input", e => { radarKw = e.target.value.trim().toLowerCase(); renderRadar(); });
+  document.getElementById("btn-radar-sel-all").addEventListener("click", () => {
+    const visible = filteredRadarItems().filter(x => x.status !== "ingested");
+    const allSel = visible.length > 0 && visible.every(x => radarSelected.has(x.id));
+    visible.forEach(x => allSel ? radarSelected.delete(x.id) : radarSelected.add(x.id));
+    renderRadar();
+  });
+  document.getElementById("btn-radar-fetch").addEventListener("click", triggerRadarFetch);
+  document.getElementById("btn-pull-wechat").addEventListener("click", triggerPullWechat);
+  document.getElementById("btn-pull-gdoc").addEventListener("click", triggerPullGdoc);
+  document.getElementById("btn-radar-promote").addEventListener("click", () => triggerRadarPromote([...radarSelected]));
+  document.getElementById("btn-radar-dismiss").addEventListener("click", () => triggerRadarDismiss([...radarSelected]));
+  document.getElementById("btn-toggle-inbox").addEventListener("click", () => {
+    document.getElementById("inbox-composer").classList.toggle("open");
+  });
+  document.getElementById("btn-close-inbox").addEventListener("click", () => {
+    document.getElementById("inbox-composer").classList.remove("open");
+  });
+  document.getElementById("btn-inbox-submit").addEventListener("click", triggerInboxSubmit);
+
   document.getElementById("dr-close").addEventListener("click", closeTraceDrawer);
   document.getElementById("drawer-backdrop").addEventListener("click", closeTraceDrawer);
   document.querySelectorAll("[data-left]").forEach(b => b.addEventListener("click", () => { leftTab = b.dataset.left; renderDrawerPanes(); }));
@@ -2266,7 +2874,11 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
     PAGES.find(p => p.type === "paper") ||
     PAGES[0];
 
-  if (hash.startsWith("#/traces")) {
+  if (hash.startsWith("#/radar")) {
+    if (defaultLanding) currentSlug = defaultLanding.slug;
+    renderNavTree();
+    switchView("radar");
+  } else if (hash.startsWith("#/traces")) {
     if (defaultLanding) currentSlug = defaultLanding.slug;
     renderNavTree();
     switchView("traces");
@@ -2278,6 +2890,7 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
   } else {
     renderNavTree();
   }
+  probeInteractiveServer();
 })();
 </script>
 </body>
@@ -2357,12 +2970,18 @@ def build_editorial_site(
             }
         )
 
+    radar_items = [
+        it.model_dump(mode="json")
+        for it in RadarStore(vault).list_items(days=21, status="all")
+    ]
+
     payload = {
         "vault_name": cfg.vault.name,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "raw_count": len(raw_files),
         "pages": serialized_pages,
         "spans": enriched_spans,
+        "radar": radar_items,
     }
 
     target_dir = out_dir.expanduser().resolve() if out_dir else (vault / ".wiki" / "site")
@@ -2379,6 +2998,11 @@ def build_editorial_site(
         rendered_html = rendered_html.replace(
             'const hash = location.hash || "";',
             'const hash = location.hash || "#/traces";',
+        )
+    elif default_view == "radar":
+        rendered_html = rendered_html.replace(
+            'const hash = location.hash || "";',
+            'const hash = location.hash || "#/radar";',
         )
 
     index_html = target_dir / "index.html"

@@ -5,6 +5,7 @@ description = "Lightweight local-first personal LLM Wiki with Zotero, Obsidian, 
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=44.0.0",
     "html2text>=2024.2.26",
     "httpx>=0.28.0",
     "mcp>=1.6.0",
@@ -16,6 +17,7 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "pyyaml>=6.0.2",
     "rich>=13.9.0",
+    "segno>=1.6.0",
     "socksio>=1.0.0",
     "tomli-w>=1.0.0",
     "trafilatura>=2.0.0",

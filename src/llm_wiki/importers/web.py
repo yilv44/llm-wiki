@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -44,15 +46,47 @@ def _try_fetch_github_readme(url: str, client: httpx.Client) -> FetchedWebPage |
     return None
 
 
+_DIRECT_DOMAINS = (
+    "mp.weixin.qq.com",
+    "weixin.qq.com",
+    "zhihu.com",
+    "juejin.cn",
+    "csdn.net",
+    "cnblogs.com",
+)
+
+
+def _should_bypass_proxy(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in _DIRECT_DOMAINS)
+
+
 def fetch_web_url(url: str, timeout: float = 20.0) -> FetchedWebPage:
     """Fetch a web page or GitHub repo README and return clean Markdown."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
+    client_kwargs: dict[str, object] = {
+        "follow_redirects": True,
+        "timeout": timeout,
+        "headers": headers,
+    }
+    if _should_bypass_proxy(url):
+        client_kwargs["trust_env"] = False
+    elif not any(
+        os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    ):
+        sys_proxies = urllib.request.getproxies()
+        detected_proxy = sys_proxies.get("https") or sys_proxies.get("http")
+        if detected_proxy:
+            client_kwargs["proxy"] = detected_proxy
+
+    with httpx.Client(**client_kwargs) as client:  # type: ignore[arg-type]
         gh = _try_fetch_github_readme(url, client)
         if gh is not None:
             return gh

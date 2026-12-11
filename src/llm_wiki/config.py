@@ -41,6 +41,7 @@ class VaultSettings(BaseModel):
 class LLMSettings(BaseModel):
     provider: Literal["deepseek", "openai", "gemini"] = "deepseek"
     model: str = "deepseek-chat"
+    vision_model: str = "deepseek-flash"
     base_url: str = "https://api.deepseek.com"
     api_key_env: str = "DEEPSEEK_API_KEY"
     temperature: float = 0.2

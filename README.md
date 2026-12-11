@@ -40,7 +40,8 @@ flowchart LR
     WIKI --> IDX["确定性 index.md + SQLite FTS5"]
 
     IDX --> OBS["Obsidian 浏览 & Graph View"]
-    IDX --> SITE["wiki site build / serve<br/>(Editorial Studio 静态工作台)"]
+    IDX --> SITE["wiki site build / serve<br/>(Editorial Studio + Radar 审核台)"]
+    RADAR["每日雷达 / Google Docs / 公众号溯源<br/>(wiki radar / wiki inbox)"] --> COMP
     IDX --> PACK["wiki query / wiki pack<br/>(一键喂给网页端 AI)"]
     IDX --> MCP["wiki mcp<br/>(极简 3 工具只读 MCP)"]
     IDX --> LINT["wiki lint<br/>(断链 / 孤立页 / 膨胀比检查)"]
@@ -177,14 +178,34 @@ uv run wiki trace report                                        # 生成单文�
 uv run wiki trace prune --keep-days 30                          # 清理旧压缩正文 Blob，保留统计账本
 ```
 
-### 6. Editorial Research Studio 静态知识工作台（网页端）
+### 6. 每日技术情报雷达、随手收件箱与网页审核台（Editorial Studio）
 
-无需启动常驻后端或数据库，一键将整个 Vault 编译为静态站点（`<vault>/.wiki/site/`），集成了 **Knowledge Wiki（双链悬浮预览 / KaTeX / Mermaid）**、**Evolution Chronicle（项目决策演进时间线）**、**Interactive Atlas（交互式关系图谱）** 与 **Trace Observatory** 四个视图：
+无需外部数据库或常驻云端服务，`wiki radar` 每日定时抓取可定制的多层免费信源（GitHub Releases、AI Infra / Agentic RL 工程博客、Hacker News、HuggingFace Daily Papers、arXiv 与泛科技/AI 新闻 RSS），经 LLM 批量去重打分并生成候选池；`wiki inbox` 自动对公众号文章、截图摘录、本地文件或 Google 文档收件箱做**一手源头溯源（arXiv / GitHub / 原文）**。
+
+在浏览器运行 `wiki site serve`（仅绑定本机 `127.0.0.1`），即可在 **Radar & Inbox** 标签页直接勾选高价值条目一键编译入库：
 
 ```powershell
-uv run wiki site build                                          # 编译静态工作台并在浏览器打开
-uv run wiki site serve                                          # 本机 127.0.0.1:8765 轻量预览
-uv run wiki site build --out ./exported-site --trace-limit 0    # 导出不含 Trace 正文的干净版本
+# 每日情报雷达（初始化配置 -> 抓取打分 -> 列出候选 -> 编译选中项）
+uv run wiki radar init                                          # 生成 <vault>/radar.toml（可随时增删信源与偏好）
+uv run wiki radar fetch                                         # 拉取今日动态、去重并由 DeepSeek 批量打分摘要
+uv run wiki radar list                                          # 终端查看待审核候选队列
+uv run wiki radar promote --from-md inbox/digests/YYYY-MM-DD.md # 编译在 Obsidian 中勾选 - [x] 的条目
+
+# 随手投喂与一手溯源（链接 / 截图 / 本地 drops / Google 文档 / 微信 ClawBot）
+uv run wiki inbox add "https://github.com/volcengine/verl"      # 溯源并入队（加 --compile 直接编译）
+uv run wiki inbox add --image screenshot.png                    # 调用 deepseek-flash 识图并自动溯源
+uv run wiki inbox scan                                          # 扫描 <vault>/inbox/drops/（PDF/MD/urls.txt）
+uv run wiki inbox pull-gdoc "https://docs.google.com/document/d/<ID>/edit" --save  # 首次绑定并拉取 Google 文档
+uv run wiki inbox pull-gdoc                                     # 后续一键增量同步（自动去重，不重复导入）
+
+# 微信官方 ClawBot（iLink 协议：手机微信直接转发公众号文章或截图）
+uv run wiki wechat login                                        # 生成官方二维码，手机微信扫码一次绑定
+uv run wiki wechat sync                                         # 拉取未读/离线微信转发（截图自动 deepseek-flash 识图）
+uv run wiki wechat listen                                       # 实时长轮询监听并在微信自动回复确认（带 #编译 直接入库）
+
+# Editorial Research Studio（含 Knowledge / Radar / Chronicle / Atlas / Traces）
+uv run wiki site serve                                          # 本机 127.0.0.1:8765 启动交互审核工作台
+uv run wiki site build --out ./exported-site --trace-limit 0    # 导出不含 Trace 正文的静态版本
 ```
 
 ---

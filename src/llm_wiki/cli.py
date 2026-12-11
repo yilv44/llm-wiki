@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import functools
-import http.server
 import webbrowser
 from pathlib import Path
 from typing import Annotated, Optional
@@ -34,13 +32,28 @@ from llm_wiki.importers.zotero import (
     list_zotero_collections,
     list_zotero_papers,
 )
+from llm_wiki.inbox import (
+    import_gdocs_inbox_markdown,
+    promote_radar_items,
+    pull_gdocs_inbox,
+    scan_inbox_drops,
+    stage_inbox_item,
+)
 from llm_wiki.lint import run_deterministic_lint
 from llm_wiki.mcp_server import run_mcp_stdio
 from llm_wiki.pack import build_context_pack
 from llm_wiki.project_compiler import compile_project_from_plan, generate_project_plan
 from llm_wiki.query import answer_query, run_llm_semantic_lint
+from llm_wiki.radar import (
+    RadarStore,
+    fetch_daily_radar,
+    init_radar_config,
+    load_radar_config,
+    parse_checked_ids_from_markdown,
+)
 from llm_wiki.site_builder import build_editorial_site
 from llm_wiki.store import StateLedger, WikiStore
+from llm_wiki.studio_server import create_studio_server
 from llm_wiki.trace_report import generate_trace_dashboard
 from llm_wiki.tracing import TraceStore
 from llm_wiki.vault import (
@@ -48,6 +61,16 @@ from llm_wiki.vault import (
     list_raw_files,
     list_wiki_pages,
     rebuild_index_md,
+)
+from llm_wiki.vision import analyze_image_with_vision
+from llm_wiki.wechat import (
+    WeChatILinkClient,
+    WeChatSession,
+    listen_wechat_forever,
+    load_wechat_session,
+    render_qr_login_assets,
+    save_wechat_session,
+    sync_wechat_messages,
 )
 
 console = Console()
@@ -62,8 +85,14 @@ trace_app = typer.Typer(help="Inspect DeepSeek / LLM call traces, KV-Cache hit r
 app.add_typer(trace_app, name="trace")
 project_app = typer.Typer(help="Import and compile multi-month project evolution from Codex / Claude Code sessions.")
 app.add_typer(project_app, name="project")
-site_app = typer.Typer(help="Build or preview the Editorial Research Studio static frontend (Wiki + Graph + Traces).")
+site_app = typer.Typer(help="Build or preview the Editorial Research Studio frontend (Wiki + Radar + Graph + Traces).")
 app.add_typer(site_app, name="site")
+radar_app = typer.Typer(help="Daily tech/AI/paper radar: fetch, triage, review, and promote into wiki/.")
+app.add_typer(radar_app, name="radar")
+inbox_app = typer.Typer(help="Capture ad-hoc URLs, WeChat articles, screenshot notes, local drops, and Google Docs inbox.")
+app.add_typer(inbox_app, name="inbox")
+wechat_app = typer.Typer(help="Connect official WeChat ClawBot (iLink) to forward articles and screenshots directly into llm-wiki.")
+app.add_typer(wechat_app, name="wechat")
 
 
 VaultOpt = Annotated[
@@ -772,7 +801,7 @@ def site_build(
         Panel.fit(
             f"[green]Editorial Research Studio built:[/green] `{index_html}`\n"
             f"Pages compiled: [bold]{page_cnt}[/bold] | Trace spans embedded: [bold]{span_cnt}[/bold]\n"
-            f"Views: Knowledge Wiki · Evolution Chronicle · Interactive Atlas · Trace Observatory",
+            f"Views: Knowledge Wiki · Radar & Inbox · Evolution Chronicle · Interactive Atlas · Trace Observatory",
             title="wiki site build",
         )
     )
@@ -798,7 +827,7 @@ def site_serve(
     ] = True,
     vault: VaultOpt = None,
 ) -> None:
-    """Build the Editorial Research Studio site and serve it over a lightweight local HTTP server."""
+    """Build the Editorial Research Studio site and serve it with local interactive Radar/Inbox actions."""
     vp = _ensure_vault_exists(vault)
     index_html, page_cnt, span_cnt = build_editorial_site(
         vp,
@@ -807,12 +836,18 @@ def site_serve(
     )
     site_dir = index_html.parent
     url = f"http://{host}:{port}"
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(site_dir))
-    httpd = http.server.ThreadingHTTPServer((host, port), handler)
+    httpd = create_studio_server(
+        vp,
+        site_dir,
+        host=host,
+        port=port,
+        trace_limit=trace_limit,
+    )
     console.print(
         Panel.fit(
             f"[green]Serving Editorial Research Studio at:[/green] [bold]{url}[/bold]\n"
             f"Directory: `{site_dir}` ({page_cnt} pages, {span_cnt} trace spans)\n"
+            f"Interactive API enabled on local loopback (Radar fetch / Promote / Inbox add).\n"
             f"Press [bold]Ctrl+C[/bold] to stop.",
             title="wiki site serve",
         )
@@ -825,6 +860,600 @@ def site_serve(
         console.print("\n[yellow]Stopped local site server.[/yellow]")
     finally:
         httpd.server_close()
+
+
+@radar_app.command("init")
+def radar_init(
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing radar.toml.")] = False,
+    vault: VaultOpt = None,
+) -> None:
+    """Create <vault>/radar.toml with default AI Infra, Agentic RL, tech blog, and AI news feeds."""
+    vp = _ensure_vault_exists(vault)
+    cfg_path = init_radar_config(vp, force=force)
+    console.print(
+        Panel.fit(
+            f"[green]Radar config ready:[/green] `{cfg_path}`\n"
+            f"Edit topics, feeds, GitHub releases, or focus_prompt anytime, then run `uv run wiki radar fetch`.",
+            title="wiki radar init",
+        )
+    )
+
+
+@radar_app.command("fetch")
+def radar_fetch(
+    digest_date: Annotated[
+        Optional[str],
+        typer.Option("--date", help="Digest date YYYY-MM-DD (defaults to today)."),
+    ] = None,
+    use_llm: Annotated[
+        bool,
+        typer.Option("--llm/--no-llm", help="Score and summarize items with configured LLM."),
+    ] = True,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-fetch items even if already seen in previous digests."),
+    ] = False,
+    rebuild_site: Annotated[
+        bool,
+        typer.Option("--rebuild-site/--no-rebuild-site", help="Refresh Editorial Studio site data after fetch."),
+    ] = True,
+    pull_gdoc: Annotated[
+        bool,
+        typer.Option("--pull-gdoc/--no-pull-gdoc", help="Also pull configured Google Docs inbox if set in radar.toml."),
+    ] = True,
+    pull_wechat: Annotated[
+        bool,
+        typer.Option("--pull-wechat/--no-pull-wechat", help="Also pull unread WeChat ClawBot forwards if logged in."),
+    ] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Fetch daily AI Infra, Agentic RL, tech news & papers, triage with LLM, and build today's candidate digest."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    init_radar_config(vp, force=False)
+
+    with console.status("Fetching configured radar feeds and triaging candidates..."):
+        res = fetch_daily_radar(vp, cfg, digest_date=digest_date, use_llm=use_llm, force=force)
+
+    extra_msgs = []
+    if pull_gdoc and load_radar_config(vp).gdocs_inbox_id.strip():
+        try:
+            with console.status("Syncing configured Google Docs inbox..."):
+                _, g_added, g_skipped = pull_gdocs_inbox(vp, cfg, use_llm=use_llm)
+            extra_msgs.append(f"Google Docs inbox: [green]+{len(g_added)} new[/green] ({g_skipped} already seen)")
+        except Exception as exc:
+            extra_msgs.append(f"[yellow]Google Docs sync skipped:[/yellow] {escape(str(exc)[:140])}")
+
+    if pull_wechat and load_wechat_session(vp) is not None:
+        try:
+            with console.status("Syncing WeChat ClawBot forwards..."):
+                w_sum = sync_wechat_messages(vp, cfg, use_llm=use_llm)
+            extra_msgs.append(
+                f"WeChat ClawBot: [green]+{len(w_sum.queued_items)} new[/green] ({w_sum.skipped_duplicates} already seen)"
+            )
+        except Exception as exc:
+            extra_msgs.append(f"[yellow]WeChat sync skipped:[/yellow] {escape(str(exc)[:140])}")
+
+    extra_block = ("\n" + "\n".join(extra_msgs)) if extra_msgs else ""
+
+    ok_sources = sum(1 for s in res.source_stats if s.ok)
+    failed_sources = [s for s in res.source_stats if not s.ok]
+    tok_info = f" | LLM tokens: {res.usage.total_tokens:,}" if res.usage.total_tokens else ""
+    console.print(
+        Panel.fit(
+            f"Date: [bold]{res.digest_date}[/bold] | New candidates: [green bold]{len(res.new_items)}[/green bold] "
+            f"| Duplicates skipped: {res.skipped_duplicates}{tok_info}\n"
+            f"Sources succeeded: [bold]{ok_sources}/{len(res.source_stats)}[/bold]\n"
+            f"Markdown checklist: `{res.markdown_path}`{extra_block}",
+            title="wiki radar fetch",
+        )
+    )
+    if failed_sources:
+        for fs in failed_sources[:6]:
+            console.print(f"[dim]  source skipped ({escape(fs.name)}): {escape(fs.error)}[/dim]")
+
+    if res.new_items:
+        table = Table(title=f"Top Candidates ({res.digest_date})")
+        table.add_column("ID", style="cyan", no_wrap=True)
+        table.add_column("Score", justify="right", no_wrap=True)
+        table.add_column("Category", style="magenta", no_wrap=True)
+        table.add_column("Title & Summary")
+        for it in res.new_items[:15]:
+            score_str = f"{it.score:.1f}" if it.score > 0 else "-"
+            summary_part = f"\n[dim]{escape(it.summary_zh)}[/dim]" if it.summary_zh else ""
+            table.add_row(it.id, score_str, it.category, f"{escape(it.title)}{summary_part}")
+        console.print(table)
+
+    if rebuild_site:
+        build_editorial_site(vp)
+        console.print("[dim]Refreshed Editorial Studio site data (`wiki site serve` to review in browser).[/dim]")
+
+
+@radar_app.command("list")
+def radar_list(
+    digest_date: Annotated[Optional[str], typer.Option("--date", help="Filter to a single YYYY-MM-DD digest.")] = None,
+    days: Annotated[int, typer.Option("--days", "-d", help="How many recent digest files to scan.")] = 7,
+    status: Annotated[str, typer.Option("--status", "-s", help="pending | ingested | dismissed | error | all")] = "pending",
+    category: Annotated[str, typer.Option("--category", "-c", help="Category filter or 'all'.")] = "all",
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Max rows to display.")] = 30,
+    vault: VaultOpt = None,
+) -> None:
+    """List pending or historical Radar & Inbox candidate items."""
+    vp = _ensure_vault_exists(vault)
+    store = RadarStore(vp)
+    items = store.list_items(digest_date=digest_date, days=days, status=status, category=category)
+    if not items:
+        console.print("[yellow]No matching radar/inbox items found.[/yellow]")
+        return
+
+    table = Table(title=f"Radar & Inbox Queue ({len(items[:limit])}/{len(items)})")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Date", no_wrap=True)
+    table.add_column("Score", justify="right", no_wrap=True)
+    table.add_column("Cat/Origin", style="magenta", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Title")
+    for it in items[:limit]:
+        cat_label = f"{it.category}" if it.origin == "radar" else f"{it.origin}:{it.category}"
+        table.add_row(
+            it.id,
+            it.date,
+            f"{it.score:.1f}" if it.score > 0 else "-",
+            cat_label,
+            it.status,
+            escape(it.title),
+        )
+    console.print(table)
+
+
+@radar_app.command("promote")
+def radar_promote(
+    ids: Annotated[Optional[list[str]], typer.Argument(help="Radar item ID(s) to compile (e.g. rd_abc123).")] = None,
+    from_md: Annotated[
+        Optional[Path],
+        typer.Option("--from-md", help="Read checked `- [x]` item IDs from a digest Markdown file."),
+    ] = None,
+    min_score: Annotated[
+        Optional[float],
+        typer.Option("--min-score", help="Promote all pending items with score >= threshold."),
+    ] = None,
+    force: Annotated[bool, typer.Option("--force", help="Force recompile even if raw SHA-256 unchanged.")] = False,
+    rebuild_site: Annotated[
+        bool,
+        typer.Option("--rebuild-site/--no-rebuild-site", help="Refresh Editorial Studio after compilation."),
+    ] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Fetch first-hand sources for selected Radar/Inbox items and compile them into formal wiki/ pages."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    target_ids: list[str] = list(ids or [])
+
+    if from_md is not None:
+        md_path = from_md if from_md.is_absolute() else (vp / from_md)
+        if not md_path.is_file():
+            console.print(f"[red]Digest Markdown not found:[/red] `{md_path}`")
+            raise typer.Exit(1)
+        target_ids.extend(parse_checked_ids_from_markdown(md_path))
+
+    if min_score is not None:
+        store = RadarStore(vp)
+        for it in store.list_items(days=7, status="pending"):
+            if it.score >= min_score:
+                target_ids.append(it.id)
+
+    target_ids = list(dict.fromkeys(i.strip() for i in target_ids if i.strip()))
+    if not target_ids:
+        console.print("[yellow]No item IDs specified. Pass IDs, `--from-md`, or `--min-score`.[/yellow]")
+        raise typer.Exit(1)
+
+    with console.status(f"Promoting & compiling {len(target_ids)} selected item(s)..."):
+        outcomes = promote_radar_items(vp, cfg, target_ids, force=force)
+
+    for o in outcomes:
+        if o.ok:
+            console.print(
+                f"[green]Compiled[/green] `{o.item_id}` {escape(o.title)} -> `{escape(o.ingested_page)}`"
+            )
+        else:
+            console.print(f"[red]Failed[/red] `{o.item_id}` {escape(o.title)}: {escape(o.error)}")
+
+    if rebuild_site:
+        build_editorial_site(vp)
+
+
+@radar_app.command("dismiss")
+def radar_dismiss(
+    ids: Annotated[list[str], typer.Argument(help="Radar item ID(s) to mark dismissed.")],
+    vault: VaultOpt = None,
+) -> None:
+    """Dismiss unwanted Radar/Inbox candidate items."""
+    vp = _ensure_vault_exists(vault)
+    store = RadarStore(vp)
+    cnt = 0
+    for iid in ids:
+        found = store.find_item(iid)
+        if found:
+            d_date, item = found
+            item.status = "dismissed"
+            store.update_item(d_date, item)
+            cnt += 1
+    console.print(f"[green]Dismissed {cnt} item(s).[/green]")
+
+
+@inbox_app.command("add")
+def inbox_add(
+    text_or_url: Annotated[
+        Optional[str],
+        typer.Argument(help="URL, WeChat article excerpt, or screenshot notes (optional if --file/--image is set)."),
+    ] = None,
+    file: Annotated[Optional[Path], typer.Option("--file", "-f", help="Read capture text from a local file.")] = None,
+    image: Annotated[
+        Optional[Path],
+        typer.Option("--image", "-i", help="Analyze a local screenshot via vision model (default: deepseek-flash)."),
+    ] = None,
+    title: Annotated[str, typer.Option("--title", "-t", help="Optional title hint.")] = "",
+    origin: Annotated[str, typer.Option("--origin", help="inbox | gdocs | chat")] = "inbox",
+    compile_now: Annotated[
+        bool,
+        typer.Option("--compile/--no-compile", help="Immediately compile into wiki/ instead of queuing."),
+    ] = False,
+    use_llm: Annotated[
+        bool,
+        typer.Option("--llm/--no-llm", help="Use LLM clue extraction when resolving secondary text."),
+    ] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Resolve primary source (arXiv/GitHub/blog) from a URL, WeChat excerpt, screenshot, or note."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+
+    payload_text = (text_or_url or "").strip()
+    if file is not None:
+        payload_text = file.expanduser().resolve().read_text(encoding="utf-8", errors="replace").strip()
+        if not title:
+            title = file.stem
+    if image is not None:
+        img_path = image.expanduser().resolve()
+        if not img_path.is_file():
+            console.print(f"[red]Image not found:[/red] `{img_path}`")
+            raise typer.Exit(1)
+        with console.status(f"Analyzing screenshot `{img_path.name}` with {cfg.llm.vision_model}..."):
+            vres = analyze_image_with_vision(img_path, cfg, caption=payload_text, vault_path=vp)
+        payload_text = (f"{payload_text}\n\n" if payload_text else "") + vres.extracted_markdown
+    if not payload_text:
+        console.print("[red]Provide text/URL, `--file`, or `--image`.[/red]")
+        raise typer.Exit(1)
+
+    norm_origin = origin if origin in {"inbox", "gdocs", "chat"} else "inbox"
+    with console.status("Resolving primary source & staging inbox item..."):
+        item, outcome = stage_inbox_item(
+            vp,
+            cfg,
+            text_or_url=payload_text,
+            title=title,
+            origin=norm_origin,  # type: ignore[arg-type]
+            compile_now=compile_now,
+            use_llm=use_llm,
+        )
+
+    build_editorial_site(vp)
+    lines = [
+        f"ID: [cyan]{item.id}[/cyan] | Title: [bold]{escape(item.title)}[/bold]",
+        f"Primary URL: {escape(item.primary_url or '(note only)')}",
+    ]
+    if item.summary_zh:
+        lines.append(f"Summary: {escape(item.summary_zh)}")
+    if outcome:
+        if outcome.ok:
+            lines.append(f"[green]Compiled -> `{escape(outcome.ingested_page)}`[/green]")
+        else:
+            lines.append(f"[red]Compile error: {escape(outcome.error)}[/red]")
+    else:
+        lines.append("Status: [yellow]pending review[/yellow] (run `wiki radar promote` or review in `wiki site serve`)")
+    console.print(Panel.fit("\n".join(lines), title="wiki inbox add"))
+
+
+@inbox_app.command("scan")
+def inbox_scan(
+    compile_now: Annotated[
+        bool,
+        typer.Option("--compile/--no-compile", help="Immediately compile discovered items."),
+    ] = False,
+    use_llm: Annotated[bool, typer.Option("--llm/--no-llm", help="Use LLM clue extraction.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Scan <vault>/inbox/drops/ for new PDFs, Markdown/text notes, and urls.txt."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    with console.status("Scanning inbox/drops/ and resolving new items..."):
+        added, skipped = scan_inbox_drops(vp, cfg, compile_now=compile_now, use_llm=use_llm)
+    if added:
+        build_editorial_site(vp)
+    console.print(
+        f"[green]Inbox scan finished:[/green] {len(added)} new item(s) added, {skipped} unchanged skipped."
+    )
+    for it in added:
+        console.print(f"  - `{it.id}` {escape(it.title)} -> {escape(it.primary_url or it.raw_rel_path)}")
+
+
+@inbox_app.command("import-gdoc-md")
+def inbox_import_gdoc_md(
+    md_file: Annotated[Path, typer.Argument(help="Exported Markdown file from your Google Docs inbox.")],
+    title: Annotated[str, typer.Option("--title", "-t", help="Source label for imported items.")] = "Google Docs Inbox",
+    compile_now: Annotated[bool, typer.Option("--compile/--no-compile", help="Compile immediately.")] = False,
+    use_llm: Annotated[bool, typer.Option("--llm/--no-llm", help="Use LLM clue extraction.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Parse new entries from an exported Google Docs inbox Markdown file with deduplication."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    p = md_file.expanduser().resolve()
+    if not p.is_file():
+        console.print(f"[red]File not found:[/red] `{p}`")
+        raise typer.Exit(1)
+    content = p.read_text(encoding="utf-8", errors="replace")
+    with console.status("Importing new Google Docs inbox entries & resolving primary sources..."):
+        added, skipped = import_gdocs_inbox_markdown(
+            vp,
+            cfg,
+            content,
+            doc_title=title,
+            compile_now=compile_now,
+            use_llm=use_llm,
+        )
+    if added:
+        build_editorial_site(vp)
+    console.print(
+        f"[green]Google Docs inbox synced:[/green] {len(added)} new item(s) queued, {skipped} already seen."
+    )
+    for it in added:
+        console.print(f"  - `{it.id}` {escape(it.title)} ({escape(it.primary_url or 'note')})")
+
+
+@inbox_app.command("pull-gdoc")
+def inbox_pull_gdoc(
+    doc_url_or_id: Annotated[
+        Optional[str],
+        typer.Argument(help="Google Docs URL or Document ID (omit after first run if saved in radar.toml)."),
+    ] = None,
+    save: Annotated[
+        bool,
+        typer.Option("--save", help="Persist this Google Docs ID into <vault>/radar.toml for future one-click sync."),
+    ] = False,
+    title: Annotated[str, typer.Option("--title", "-t", help="Source label for imported items.")] = "Google Docs Inbox",
+    compile_now: Annotated[bool, typer.Option("--compile/--no-compile", help="Compile immediately.")] = False,
+    use_llm: Annotated[bool, typer.Option("--llm/--no-llm", help="Use LLM clue extraction.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Pull new entries directly from a Google Doc inbox via HTTPS/proxy (no TUN or external plugin needed)."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    try:
+        with console.status("Pulling Google Docs inbox & resolving primary sources..."):
+            doc_id, added, skipped = pull_gdocs_inbox(
+                vp,
+                cfg,
+                doc_url_or_id=doc_url_or_id or "",
+                doc_title=title,
+                save_to_config=save,
+                compile_now=compile_now,
+                use_llm=use_llm,
+            )
+    except Exception as exc:
+        console.print(f"[red]Google Docs sync failed:[/red] {escape(str(exc))}")
+        raise typer.Exit(1)
+
+    if added:
+        build_editorial_site(vp)
+    console.print(
+        Panel.fit(
+            f"Doc ID: [cyan]{doc_id}[/cyan]\n"
+            f"New items queued: [green bold]{len(added)}[/green bold] | Already seen skipped: {skipped}\n"
+            f"Review & compile in browser: `uv run wiki site serve` -> **Radar** tab",
+            title="wiki inbox pull-gdoc",
+        )
+    )
+    for it in added:
+        console.print(f"  - `{it.id}` {escape(it.title)} ({escape(it.primary_url or 'note')})")
+
+
+@wechat_app.command("status")
+def wechat_status(vault: VaultOpt = None) -> None:
+    """Check whether WeChat ClawBot (iLink) is currently linked to this vault."""
+    vp = _ensure_vault_exists(vault)
+    sess = load_wechat_session(vp)
+    if sess is None:
+        console.print("[yellow]WeChat ClawBot is not linked yet.[/yellow] Run `uv run wiki wechat login` to scan QR.")
+        return
+    console.print(
+        Panel.fit(
+            f"Status: [green bold]Linked[/green bold]\n"
+            f"Bot ID: `{sess.ilink_bot_id or '(unknown)'}`\n"
+            f"Base URL: `{sess.baseurl}`\n"
+            f"Allowed sender(s): {len(sess.allowed_user_ids)} | Processed messages: {len(sess.seen_message_ids)}\n"
+            f"Updated: {sess.updated_at or '-'}",
+            title="wiki wechat status",
+        )
+    )
+
+
+@wechat_app.command("login")
+def wechat_login(
+    open_browser: Annotated[
+        bool,
+        typer.Option("--open/--no-open", help="Open local QR code page in browser for phone scanning."),
+    ] = True,
+    timeout_seconds: Annotated[
+        int,
+        typer.Option("--timeout", help="Max seconds to wait for QR scan confirmation."),
+    ] = 240,
+    vault: VaultOpt = None,
+) -> None:
+    """Generate an official WeChat ClawBot QR code and bind this vault after phone scan."""
+    vp = _ensure_vault_exists(vault)
+    client = WeChatILinkClient()
+    qr_data = client.request_login_qr()
+    qr_token = str(qr_data.get("qrcode") or "").strip()
+    qr_content = str(qr_data.get("qrcode_img_content") or "").strip()
+    baseurl = str(qr_data.get("baseurl") or client.base_url).strip()
+    if not qr_token or not qr_content:
+        console.print(f"[red]Unexpected QR response from WeChat iLink:[/red] {escape(str(qr_data))}")
+        raise typer.Exit(1)
+
+    qr_png, qr_html = render_qr_login_assets(vp, qr_content)
+    console.print(
+        Panel.fit(
+            f"[bold]请用手机微信「我 → 设置 → 插件 → 微信 ClawBot → 开始扫一扫」扫描二维码[/bold]\n"
+            f"二维码图片：`{qr_png}`\n"
+            f"离线网页：`{qr_html}`\n"
+            f"二维码内容：{escape(qr_content)}",
+            title="wiki wechat login",
+        )
+    )
+    if open_browser:
+        import os as _os
+
+        if hasattr(_os, "startfile"):
+            _os.startfile(str(qr_png))  # type: ignore[attr-defined]
+        else:
+            webbrowser.open(qr_html.as_uri())
+
+    import sys as _sys
+    import time as _time
+
+    deadline = _time.monotonic() + max(30, timeout_seconds)
+    last_state = ""
+    poll_base_url = client.base_url
+    pending_verify_code = ""
+    while _time.monotonic() < deadline:
+        try:
+            st = client.poll_login_status(
+                qr_token,
+                verify_code=pending_verify_code,
+                base_url=poll_base_url,
+                timeout=35.0,
+            )
+        except Exception:
+            continue
+        status = str(st.get("status") or "").lower()
+        if status and status != last_state:
+            console.print(f"[cyan]QR status:[/cyan] {status}")
+            last_state = status
+        if status == "scaned_but_redirect":
+            rhost = str(st.get("redirect_host") or "").strip()
+            if rhost:
+                poll_base_url = f"https://{rhost}"
+                console.print(f"[dim]Switched IDC polling host -> {rhost}[/dim]")
+            continue
+        if status == "scaned":
+            pending_verify_code = ""
+            continue
+        if status == "need_verifycode":
+            console.print("[yellow bold]NEED_VERIFYCODE: 请输入手机微信上显示的数字验证码并回车：[/yellow bold]")
+            _sys.stdout.flush()
+            code_line = _sys.stdin.readline().strip()
+            pending_verify_code = code_line
+            continue
+        if status == "confirmed":
+            bot_token = str(st.get("bot_token") or "").strip()
+            if not bot_token:
+                console.print(f"[red]Confirmed but missing bot_token:[/red] {escape(str(st))}")
+                raise typer.Exit(1)
+            session = WeChatSession(
+                bot_token=bot_token,
+                ilink_bot_id=str(st.get("ilink_bot_id") or ""),
+                ilink_user_id=str(st.get("ilink_user_id") or ""),
+                baseurl=str(st.get("baseurl") or poll_base_url or baseurl),
+            )
+            saved = save_wechat_session(vp, session)
+            console.print(
+                Panel.fit(
+                    f"[green bold]WeChat ClawBot 绑定成功！[/green bold]\n"
+                    f"Session saved locally: `{saved}` (gitignored)\n"
+                    f"现在可在微信「微信 ClawBot」对话里转发文章、链接或截图，然后运行 `wiki wechat sync` 或 `wiki wechat listen`。",
+                    title="wiki wechat login",
+                )
+            )
+            return
+        if status in {"expired", "verify_code_blocked"}:
+            console.print(f"[red]Login stopped ({status}). Run `uv run wiki wechat login` again.[/red]")
+            raise typer.Exit(1)
+
+    console.print("[yellow]Timed out waiting for QR scan confirmation.[/yellow]")
+    raise typer.Exit(1)
+
+
+@wechat_app.command("sync")
+def wechat_sync(
+    compile_now: Annotated[bool, typer.Option("--compile/--no-compile", help="Compile all synced forwards immediately.")] = False,
+    reply: Annotated[bool, typer.Option("--reply/--no-reply", help="Send confirmation reply back in WeChat.")] = True,
+    use_llm: Annotated[bool, typer.Option("--llm/--no-llm", help="Use LLM clue extraction & vision OCR.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Pull unread / offline messages from WeChat ClawBot, analyze screenshots via deepseek-flash, and queue."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    try:
+        with console.status("Syncing unread messages from WeChat ClawBot..."):
+            summary = sync_wechat_messages(
+                vp,
+                cfg,
+                auto_compile=compile_now,
+                send_reply=reply,
+                use_llm=use_llm,
+            )
+    except Exception as exc:
+        console.print(f"[red]WeChat sync failed:[/red] {escape(str(exc))}")
+        raise typer.Exit(1)
+
+    if summary.queued_items:
+        build_editorial_site(vp)
+    console.print(
+        Panel.fit(
+            f"Fetched messages: [bold]{summary.fetched_messages}[/bold] | "
+            f"New items queued: [green bold]{len(summary.queued_items)}[/green bold] | "
+            f"Auto-compiled: {summary.compiled_count} | Duplicates skipped: {summary.skipped_duplicates}",
+            title="wiki wechat sync",
+        )
+    )
+    for it in summary.queued_items:
+        console.print(f"  - `{it.id}` {escape(it.title)} ({escape(it.primary_url or 'note')})")
+    for err in summary.errors:
+        console.print(f"  [red]error:[/red] {escape(err)}")
+
+
+@wechat_app.command("listen")
+def wechat_listen(
+    compile_now: Annotated[bool, typer.Option("--compile/--no-compile", help="Auto-compile every forwarded item.")] = False,
+    vault: VaultOpt = None,
+) -> None:
+    """Run real-time long-polling listener for WeChat ClawBot forwards (Ctrl+C to stop)."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    console.print(
+        Panel.fit(
+            "[green]WeChat ClawBot 实时监听已启动[/green]\n"
+            "现在直接在微信里给「微信 ClawBot」转发公众号文章、链接或截图，系统会自动识图溯源并回复确认。\n"
+            "消息中附带 `#编译` 可直接编译入正式 Wiki。按 [bold]Ctrl+C[/bold] 退出。",
+            title="wiki wechat listen",
+        )
+    )
+    try:
+        listen_wechat_forever(
+            vp,
+            cfg,
+            auto_compile=compile_now,
+            on_event=lambda msg: console.print(f"[dim]{escape(msg)}[/dim]"),
+            on_item_processed=lambda it, ok: (
+                build_editorial_site(vp),
+                console.print(
+                    f"[green]{'Compiled' if ok else 'Queued'}[/green] `{it.id}` {escape(it.title)} -> {escape(it.primary_url or 'note')}"
+                ),
+            ),
+        )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Stopped WeChat listener.[/yellow]")
 
 
 if __name__ == "__main__":
