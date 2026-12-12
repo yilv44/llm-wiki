@@ -17,6 +17,7 @@ from llm_wiki.tracing import TraceStore, trace_scope
 from llm_wiki.vault import (
     append_log,
     list_wiki_pages,
+    read_wiki_page,
     rebuild_index_md,
     slugify,
     to_posix_rel,
@@ -47,6 +48,95 @@ class QueryResult:
     intent: str = "fact_lookup"
     saved_rel_path: str | None = None
     usage: LLMUsage = field(default_factory=LLMUsage)
+    est_cost_cny: float = 0.0
+    trace_id: str = ""
+
+
+def _estimate_usage_cost_cny(usage: LLMUsage, config: WikiConfig) -> float:
+    ts = config.trace
+    return round(
+        (usage.cache_hit_tokens / 1_000_000.0) * ts.price_cache_hit_per_1m_cny
+        + (usage.cache_miss_tokens / 1_000_000.0) * ts.price_cache_miss_per_1m_cny
+        + (usage.completion_tokens / 1_000_000.0) * ts.price_output_per_1m_cny,
+        6,
+    )
+
+
+def _load_page_by_slug(vault_path: Path, slug: str) -> WikiPage | None:
+    clean = slugify(slug)
+    if not clean:
+        return None
+    store = WikiStore(vault_path)
+    store.ensure_fresh()
+    meta = store.get_page_row(clean)
+    if meta:
+        fp = vault_path / meta.rel_path
+        if fp.is_file():
+            return read_wiki_page(vault_path, fp)
+    for p in list_wiki_pages(vault_path):
+        if p.slug.lower() == clean.lower():
+            return p
+    return None
+
+
+def save_query_answer(
+    vault_path: Path,
+    config: WikiConfig,
+    question: str,
+    answer: str,
+    page_slugs: list[str] | None = None,
+    *,
+    domain: str | None = None,
+    trace_id: str = "",
+) -> tuple[str, str]:
+    """Persist a grounded Q&A synthesis into `wiki/synthesis/` and sync indexes."""
+    vault = vault_path.resolve()
+    pages: list[WikiPage] = []
+    for sl in page_slugs or []:
+        loaded = _load_page_by_slug(vault, sl)
+        if loaded is not None:
+            pages.append(loaded)
+
+    today = date.today().isoformat()
+    syn_slug = slugify(question, max_len=56)
+    sources = sorted({src for p in pages for src in p.frontmatter.sources})
+    tags = sorted({t for p in pages for t in p.frontmatter.tags[:2]})[:5]
+
+    chosen_domain = (domain or "").strip().lower()
+    if not chosen_domain and pages:
+        dom_counts: dict[str, int] = {}
+        for p in pages:
+            d = (p.frontmatter.domain or "general").strip()
+            dom_counts[d] = dom_counts.get(d, 0) + 1
+        chosen_domain = max(dom_counts.items(), key=lambda kv: kv[1])[0]
+    if not chosen_domain:
+        chosen_domain = "general"
+
+    fm = PageFrontmatter(
+        type="synthesis",
+        title=question.strip()[:80],
+        summary=f"Query synthesis across {len(pages)} wiki pages." if pages else "Wiki Q&A synthesis note.",
+        status="draft",
+        created=today,
+        updated=today,
+        domain=chosen_domain,
+        sources=sources,
+        tags=tags or ["synthesis"],
+    )
+    linked_refs = "\n".join(f"- [[{p.slug}|{p.frontmatter.title}]]" for p in pages)
+    body_parts = [f"# {question.strip()}", answer.strip()]
+    if linked_refs:
+        body_parts.append(f"## 参考页面\n\n{linked_refs}")
+    body = "\n\n".join(body_parts) + "\n"
+
+    saved_path = write_wiki_page(vault, "synthesis", syn_slug, fm, body)
+    saved_rel = to_posix_rel(vault, saved_path)
+    rebuild_index_md(vault)
+    WikiStore(vault).rebuild()
+    append_log(vault, "query-save", question.strip()[:80], f"- Saved to `{saved_rel}`")
+    if config.trace.enabled and trace_id:
+        TraceStore(vault, config.trace).attach_output_pages(trace_id, [saved_rel])
+    return syn_slug, saved_rel
 
 
 def select_relevant_pages(
@@ -97,6 +187,9 @@ def answer_query(
     save: bool = False,
     fast: bool = False,
     stream: bool = False,
+    domain: str | None = None,
+    focus_slug: str | None = None,
+    history: list[dict[str, str]] | None = None,
     on_chunk: Callable[[str], None] | None = None,
     on_retrieved: Callable[[list[WikiPage], str, str], None] | None = None,
     llm_client: BaseLLMClient | None = None,
@@ -108,22 +201,49 @@ def answer_query(
         config.llm, vault_path=vault_path, trace_settings=config.trace
     )
 
+    clean_domain = (domain or "").strip().lower()
+    if clean_domain == "all":
+        clean_domain = ""
+
+    # Include previous user question briefly in retrieval query when following up
+    retrieval_query = question
+    if history:
+        prev_users = [str(m.get("content") or "").strip() for m in history if m.get("role") == "user"]
+        if prev_users and len(question) < 60:
+            retrieval_query = f"{prev_users[-1][:120]} {question}"
+
     # Wrap routing + answering under one shared trace_id for clean waterfall inspection
     with trace_scope(op="query", stage="answer_query", target=question[:120]) as tctx:
+        trace_id = tctx.trace_id
         ret = retrieve_pages(
             vault_path,
             config,
-            question,
-            max_pages=budget_pages,
+            retrieval_query,
+            max_pages=budget_pages + (4 if clean_domain else 0),
             use_index_router=False if fast else None,
             llm_client=client,
         )
-        pages = ret.pages
+        pages = list(ret.pages)
+        if clean_domain:
+            in_dom = [p for p in pages if (p.frontmatter.domain or "general").lower() == clean_domain]
+            out_dom = [p for p in pages if (p.frontmatter.domain or "general").lower() != clean_domain]
+            pages = (in_dom + out_dom)[:budget_pages]
+        else:
+            pages = pages[:budget_pages]
+
+        # Pin focused page (when asking about the currently open article)
+        if focus_slug and focus_slug.strip():
+            focused = _load_page_by_slug(vault_path, focus_slug.strip())
+            if focused is not None:
+                pages = [focused] + [p for p in pages if p.slug != focused.slug]
+                pages = pages[: max(budget_pages, 1)]
+
         if not pages:
             return QueryResult(
                 question=question,
                 answer="知识库当前为空，请先用 `wiki zotero import` 或 `wiki ingest` 导入并编译资料。",
                 route_mode=ret.route_mode,
+                trace_id=trace_id,
             )
 
         if on_retrieved is not None:
@@ -139,10 +259,22 @@ def answer_query(
             ret.lexical_queries or [question],
             config.query.max_chars_per_page,
         )
+        history_block = ""
+        if history:
+            trimmed = history[-6:]
+            lines = []
+            for turn in trimmed:
+                role = "User" if turn.get("role") == "user" else "Assistant"
+                content = str(turn.get("content") or "").strip()[:700]
+                if content:
+                    lines.append(f"**{role}**: {content}")
+            if lines:
+                history_block = "## Recent Conversation Context\n\n" + "\n\n".join(lines) + "\n\n"
+
         user_prompt = (
             f"## Vault Index Overview\n\n{index_snippet}\n\n"
             f"## Selected Wiki Pages ({len(pages)} pages, intent={ret.intent})\n\n{context_block}\n\n"
-            f"---\n\n## User Question\n\n{question}"
+            f"---\n\n{history_block}## User Question\n\n{question}"
         )
 
         if stream or on_chunk is not None:
@@ -159,36 +291,19 @@ def answer_query(
         completion_tokens=ret.usage.completion_tokens + ans_usage.completion_tokens,
         total_tokens=ret.usage.total_tokens + ans_usage.total_tokens,
     )
+    est_cost = _estimate_usage_cost_cny(total_usage, config)
 
     saved_rel: str | None = None
     if save:
-        today = date.today().isoformat()
-        syn_slug = slugify(question, max_len=56)
-        sources = sorted({src for p in pages for src in p.frontmatter.sources})
-        tags = sorted({t for p in pages for t in p.frontmatter.tags[:2]})[:5]
-        fm = PageFrontmatter(
-            type="synthesis",
-            title=question[:80],
-            summary=f"Query synthesis across {len(pages)} wiki pages.",
-            status="draft",
-            created=today,
-            updated=today,
-            sources=sources,
-            tags=tags or ["synthesis"],
+        _, saved_rel = save_query_answer(
+            vault_path,
+            config,
+            question,
+            answer,
+            [p.slug for p in pages],
+            domain=clean_domain or None,
+            trace_id=trace_id,
         )
-        linked_refs = "\n".join(f"- [[{p.slug}|{p.frontmatter.title}]]" for p in pages)
-        body = (
-            f"# {question}\n\n"
-            f"{answer.strip()}\n\n"
-            f"## 参考页面\n\n{linked_refs}\n"
-        )
-        saved_path = write_wiki_page(vault_path, "synthesis", syn_slug, fm, body)
-        saved_rel = to_posix_rel(vault_path, saved_path)
-        rebuild_index_md(vault_path)
-        WikiStore(vault_path).rebuild()
-        append_log(vault_path, "query-save", question[:80], f"- Saved to `{saved_rel}`")
-        if config.trace.enabled:
-            TraceStore(vault_path, config.trace).attach_output_pages(tctx.trace_id, [saved_rel])
 
     return QueryResult(
         question=question,
@@ -198,6 +313,8 @@ def answer_query(
         intent=ret.intent,
         saved_rel_path=saved_rel,
         usage=total_usage,
+        est_cost_cny=est_cost,
+        trace_id=trace_id,
     )
 
 

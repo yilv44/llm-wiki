@@ -104,7 +104,7 @@
         ctx.beginPath();
         const rad = n.center ? 7.5 : (hoverNode === n ? 6.5 : 4.8);
         ctx.arc(n.x, n.y, rad, 0, Math.PI * 2);
-        ctx.fillStyle = n.center ? "#B85A3A" : nodeColor(n.page);
+        ctx.fillStyle = n.center ? "#2563EB" : nodeColor(n.page);
         ctx.fill();
         if (n.center || hoverNode === n) {
           ctx.lineWidth = 2;
@@ -199,19 +199,48 @@
 
     const domInfo = domainInfo(page.domain);
     const conceptActions = (page.type === "concept" && S.state.interactiveMode)
-      ? `<span class="article-actions">
-           <button class="article-action-btn" id="btn-concept-rewrite" title="按 7 段百科模板重新精写本概念页（约 10-18 秒）">↻ 百科重写</button>
-           <button class="article-action-btn danger" id="btn-concept-archive" title="删除或合并本概念页（自动清理所有 wikilink，不留断链）">归档 / 合并</button>
-         </span>`
+      ? `<button class="article-action-btn" id="btn-concept-rewrite" title="按 7 段百科模板重新精写本概念页（约 10-18 秒）">↻ 百科重写</button>
+         <button class="article-action-btn danger" id="btn-concept-archive" title="删除或合并本概念页（自动清理所有 wikilink，不留断链）">归档 / 合并</button>`
       : "";
+    const askPageBtn = S.state.interactiveMode
+      ? `<button class="article-action-btn" id="btn-ask-this-page" title="绑定当前页面向知识库提问">✦ 问本页</button>`
+      : "";
+    const actionsHtml = (askPageBtn || conceptActions)
+      ? `<span class="article-actions">${askPageBtn}${conceptActions}</span>`
+      : "";
+    let heroFigureHtml = "";
+    let bodyForRender = page.body || "";
+    if (page.hero_image) {
+      const heroFile = String(page.hero_image).split("/").pop();
+      const heroSrc = `wiki-assets/${encodeURIComponent(heroFile)}`;
+      const capText = page.hero_caption || `${page.title} — 核心架构图`;
+      heroFigureHtml = `
+        <figure class="hero-figure-card">
+          <img src="${heroSrc}" alt="${esc(capText)}" loading="lazy" />
+          <figcaption class="hero-figure-caption">
+            <span>${esc(capText)}</span>
+            <span style="flex-shrink:0;font-size:11px;color:var(--ink-faint);">点击放大 🔍</span>
+          </figcaption>
+        </figure>
+      `;
+      // Remove duplicate top-level markdown image pointing to the exact same hero asset (kept in .md for Obsidian)
+      const escapedFile = heroFile.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      bodyForRender = bodyForRender.replace(
+        new RegExp(`!\\[[^\\]]*\\]\\((?:\\.\\.\\/assets\\/|wiki\\/assets\\/)?${escapedFile}\\)\\s*`, "i"),
+        ""
+      );
+    }
+
     const wrap = document.getElementById("article-wrap");
+    wrap.style.setProperty("--page-accent", domInfo.color);
     wrap.innerHTML = `
+      <div class="article-domain-bar"></div>
       <div class="eyebrow">
-        <span class="domain-pill"><span class="mini-dot" style="background:${domInfo.color};"></span>${esc(domInfo.label)}</span>
+        <span class="domain-pill" style="border-color:${domInfo.color}44;background:${domInfo.color}14;color:${domInfo.color};"><span class="mini-dot" style="background:${domInfo.color};"></span>${esc(domInfo.label)}</span>
         <span class="badge badge-${esc(page.type)}">${esc(roleLabel)}</span>
         ${statusBadge}
         <span class="mono" style="font-size:11.5px;">${esc(page.rel_path)}</span>
-        ${conceptActions}
+        ${actionsHtml}
       </div>
       <div id="article-inline-status"></div>
       <h1 class="article-title">${esc(page.title)}</h1>
@@ -221,7 +250,8 @@
         ${tagsHtml ? `<div style="width:100%;display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;">${tagsHtml}</div>` : ""}
       </div>
       ${supBanner}
-      <div class="prose" id="article-prose">${S.md.renderMarkdownHtml(page.body)}</div>
+      ${heroFigureHtml}
+      <div class="prose" id="article-prose">${S.md.renderMarkdownHtml(bodyForRender)}</div>
       ${colophonHtml}
     `;
 
@@ -230,6 +260,11 @@
     if (traceBtn) {
       traceBtn.addEventListener("click", () => S.traces.openTraceDrawer(traceBtn.dataset.span));
     }
+    const askPageEl = document.getElementById("btn-ask-this-page");
+    if (askPageEl) {
+      askPageEl.addEventListener("click", () => S.ask?.openAskDrawer({ pinSlug: page.slug }));
+    }
+    S.ask?.renderScopeControls();
 
     const rewriteBtn = document.getElementById("btn-concept-rewrite");
     if (rewriteBtn) {

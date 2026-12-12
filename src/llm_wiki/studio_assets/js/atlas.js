@@ -146,10 +146,10 @@
         ctx.lineTo(b.x, b.y);
         ctx.lineWidth = activeEdge ? 1.6 : 0.8;
         ctx.strokeStyle = activeEdge
-          ? "#B85A3A"
+          ? "#2563EB"
           : (hovered
-              ? (isDark ? "rgba(255,255,255,0.04)" : "rgba(28,25,23,0.04)")
-              : (isDark ? "rgba(255,255,255,0.11)" : "rgba(28,25,23,0.11)"));
+              ? (isDark ? "rgba(255,255,255,0.04)" : "rgba(15,23,42,0.04)")
+              : (isDark ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.12)"));
         ctx.stroke();
       });
 

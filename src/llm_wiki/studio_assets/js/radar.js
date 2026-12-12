@@ -490,13 +490,21 @@
     return g.defaultOpen;
   }
 
+  function scoreClass(val) {
+    const n = Number(val || 0);
+    if (n >= 8.5) return "hot";
+    if (n >= 7.5) return "high";
+    if (n >= 6.5) return "mid";
+    return "";
+  }
+
   function renderCompactRowHtml(it) {
     const checked = radarSelected.has(it.id);
     const active = it.id === focusedId;
     const compiling = isItemActivelyCompiling(it.id);
     const cst = compiling ? getItemCompileState(it.id) : null;
     const scoreVal = Number(it.score || 0);
-    const scoreCls = scoreVal >= 8.0 ? "high" : (scoreVal >= 6.5 ? "mid" : "");
+    const scoreCls = scoreClass(scoreVal);
     const scoreTxt = scoreVal > 0 ? scoreVal.toFixed(1) : "NEW";
     const snippet = (it.summary_zh || it.why_it_matters || it.raw_snippet || "").replace(/\s+/g, " ").trim();
     const { interactiveMode } = S.state;
@@ -558,7 +566,7 @@
     const compiling = isItemActivelyCompiling(it.id);
     const cst = compiling ? getItemCompileState(it.id) : null;
     const scoreVal = Number(it.score || 0);
-    const scoreCls = scoreVal >= 8.0 ? "high" : (scoreVal >= 6.5 ? "mid" : "");
+    const scoreCls = scoreClass(scoreVal);
     const scoreTxt = scoreVal > 0 ? scoreVal.toFixed(1) : "NEW";
     const targetUrl = it.primary_url || it.url || "";
     const hasResolvedPrimary = it.primary_url && it.url && it.primary_url !== it.url;
@@ -634,7 +642,7 @@
     const compiling = isItemActivelyCompiling(item.id);
     const cst = getItemCompileState(item.id);
     const scoreVal = Number(item.score || 0);
-    const scoreCls = scoreVal >= 8.0 ? "high" : (scoreVal >= 6.5 ? "mid" : "");
+    const scoreCls = scoreClass(scoreVal);
     const scoreTxt = scoreVal > 0 ? scoreVal.toFixed(1) : "NEW";
     const targetUrl = item.primary_url || item.url || "";
     const hasResolvedPrimary = item.primary_url && item.url && item.primary_url !== item.url;
@@ -1205,8 +1213,7 @@
         updateRadarActionButtons();
         S.nav.refreshInteractiveControls();
         if (S.state.currentView === "wiki" && S.state.currentSlug) {
-          const curPage = resolveSlug(S.state.currentSlug);
-          if (curPage && curPage.type === "concept") S.wiki.renderArticle(curPage.slug);
+          S.wiki.renderArticle(S.state.currentSlug);
         }
         if (S.state.wechatListening && !wechatLiveRefreshTimer) {
           wechatLiveRefreshTimer = setInterval(() => {

@@ -25,6 +25,9 @@ class FetchedWebPage:
     markdown_body: str
     author: str = ""
     published: str = ""
+    raw_html: str = ""
+    is_github_readme: bool = False
+    readme_base_url: str = ""
 
 
 def _try_fetch_github_readme(url: str, client: httpx.Client) -> FetchedWebPage | None:
@@ -42,6 +45,8 @@ def _try_fetch_github_readme(url: str, client: httpx.Client) -> FetchedWebPage |
                     title=f"{owner}/{repo}",
                     markdown_body=resp.text.strip(),
                     author=owner,
+                    is_github_readme=True,
+                    readme_base_url=f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/",
                 )
     return None
 
@@ -118,20 +123,40 @@ def fetch_web_url(url: str, timeout: float = 20.0) -> FetchedWebPage:
         markdown_body=extracted.strip(),
         author=author.strip(),
         published=published.strip(),
+        raw_html=html,
     )
 
 
 def save_web_to_raw(vault_path: Path, page: FetchedWebPage) -> Path:
-    """Save a cleaned web page as an immutable Markdown file inside raw/web/."""
+    """Save a cleaned web page as an immutable Markdown file inside raw/web/ (plus 1 hero figure if found)."""
+    from llm_wiki.media import extract_hero_figure_from_html, extract_hero_figure_from_markdown
+
     slug = slugify(page.title)
     target = vault_path / "raw" / "web" / f"{date.today().isoformat()}-{slug}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
+
+    hero_image: str | None = None
+    hero_caption = ""
+    try:
+        fig = None
+        if page.is_github_readme and page.readme_base_url:
+            fig = extract_hero_figure_from_markdown(page.markdown_body, page.readme_base_url, vault_path, slug)
+        elif page.raw_html:
+            fig = extract_hero_figure_from_html(page.raw_html, page.url, vault_path, slug)
+        if fig is not None:
+            hero_image = fig.rel_path
+            hero_caption = fig.caption
+    except Exception:
+        pass
+
     meta = {
         "source_type": "web",
         "title": page.title,
         "url": page.url,
         "author": page.author or None,
         "published": page.published or None,
+        "hero_image": hero_image,
+        "hero_caption": hero_caption or None,
         "captured": date.today().isoformat(),
     }
     body = f"# {page.title}\n\n- Source URL: {page.url}\n\n{page.markdown_body}\n"

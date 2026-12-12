@@ -45,6 +45,8 @@ class PageFrontmatter(BaseModel):
     zotero_key: str | None = None
     authors: list[str] = Field(default_factory=list)
     year: int | None = None
+    hero_image: str | None = None
+    hero_caption: str = ""
     project: str | None = None
     project_role: ProjectRole | None = None
     supersedes: list[str] = Field(default_factory=list)

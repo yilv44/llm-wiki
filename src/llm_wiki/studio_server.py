@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from llm_wiki.concepts import archive_or_merge_concept, author_concept_page
 from llm_wiki.config import load_config
 from llm_wiki.inbox import promote_radar_items, pull_gdocs_inbox, stage_inbox_item
+from llm_wiki.query import answer_query, save_query_answer
 from llm_wiki.radar import RadarStore, fetch_daily_radar, load_radar_config
 from llm_wiki.wechat import listen_wechat_forever, load_wechat_session, sync_wechat_messages
 
@@ -264,6 +265,11 @@ def create_studio_server(
             # Prevent browser from caching stale index.html or wiki-data.js after live compiles
             self.send_header("Cache-Control", "no-store, must-revalidate")
             super().end_headers()
+
+        def _send_sse_event(self, event_name: str, payload: dict[str, Any]) -> None:
+            raw = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(raw)
+            self.wfile.flush()
 
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -599,6 +605,125 @@ def create_studio_server(
 
                 threading.Thread(target=_run_concept_author, daemon=True).start()
                 self._send_json(202, {"ok": True, "job": job_state.snapshot()})
+                return
+
+            if parsed.path == "/api/ask":
+                question = str(body.get("question") or "").strip()
+                if not question:
+                    self._send_json(400, {"ok": False, "error": "Empty question"})
+                    return
+                fast_mode = bool(body.get("fast", True))
+                domain_arg = str(body.get("domain") or "").strip() or None
+                focus_slug = str(body.get("focus_slug") or "").strip() or None
+                raw_history = body.get("history")
+                history = [m for m in raw_history if isinstance(m, dict)] if isinstance(raw_history, list) else None
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, must-revalidate")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+
+                t0 = time.perf_counter()
+                try:
+                    cfg = load_config(vault)
+
+                    def _on_retrieved(pages: list[Any], route_mode: str, intent: str) -> None:
+                        self._send_sse_event(
+                            "retrieved",
+                            {
+                                "route_mode": route_mode,
+                                "intent": intent,
+                                "retrieval_ms": int((time.perf_counter() - t0) * 1000),
+                                "pages": [
+                                    {
+                                        "slug": p.slug,
+                                        "title": p.frontmatter.title,
+                                        "type": p.frontmatter.type,
+                                        "domain": p.frontmatter.domain or "general",
+                                        "status": p.frontmatter.status,
+                                    }
+                                    for p in pages
+                                ],
+                            },
+                        )
+
+                    def _on_chunk(delta: str) -> None:
+                        if delta:
+                            self._send_sse_event("chunk", {"delta": delta})
+
+                    qres = answer_query(
+                        vault,
+                        cfg,
+                        question,
+                        fast=fast_mode,
+                        stream=True,
+                        domain=domain_arg,
+                        focus_slug=focus_slug,
+                        history=history,
+                        on_retrieved=_on_retrieved,
+                        on_chunk=_on_chunk,
+                    )
+                    self._send_sse_event(
+                        "done",
+                        {
+                            "answer": qres.answer,
+                            "route_mode": qres.route_mode,
+                            "intent": qres.intent,
+                            "latency_ms": int((time.perf_counter() - t0) * 1000),
+                            "est_cost_cny": qres.est_cost_cny,
+                            "trace_id": qres.trace_id,
+                            "usage": {
+                                "prompt_tokens": qres.usage.prompt_tokens,
+                                "cache_hit_tokens": qres.usage.cache_hit_tokens,
+                                "completion_tokens": qres.usage.completion_tokens,
+                                "total_tokens": qres.usage.total_tokens,
+                            },
+                            "pages": [
+                                {
+                                    "slug": p.slug,
+                                    "title": p.frontmatter.title,
+                                    "type": p.frontmatter.type,
+                                    "domain": p.frontmatter.domain or "general",
+                                    "status": p.frontmatter.status,
+                                }
+                                for p in qres.pages_used
+                            ],
+                        },
+                    )
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except Exception as exc:
+                    try:
+                        self._send_sse_event("error", {"error": str(exc)})
+                    except Exception:
+                        pass
+                return
+
+            if parsed.path == "/api/ask/save":
+                question = str(body.get("question") or "").strip()
+                answer = str(body.get("answer") or "").strip()
+                page_slugs = [str(x).strip() for x in (body.get("page_slugs") or []) if str(x).strip()]
+                domain_arg = str(body.get("domain") or "").strip() or None
+                trace_id = str(body.get("trace_id") or "").strip()
+                if not question or not answer:
+                    self._send_json(400, {"ok": False, "error": "Missing question or answer"})
+                    return
+                try:
+                    cfg = load_config(vault)
+                    slug, rel_path = save_query_answer(
+                        vault,
+                        cfg,
+                        question,
+                        answer,
+                        page_slugs,
+                        domain=domain_arg,
+                        trace_id=trace_id,
+                    )
+                    _rebuild_site()
+                    self._send_json(200, {"ok": True, "slug": slug, "rel_path": rel_path})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
             if parsed.path == "/api/concept/archive":

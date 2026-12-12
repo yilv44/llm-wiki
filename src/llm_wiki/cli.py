@@ -46,6 +46,7 @@ from llm_wiki.inbox import (
 )
 from llm_wiki.lint import run_deterministic_lint
 from llm_wiki.mcp_server import run_mcp_stdio
+from llm_wiki.media import backfill_vault_figures
 from llm_wiki.pack import build_context_pack
 from llm_wiki.project_compiler import compile_project_from_plan, generate_project_plan
 from llm_wiki.query import answer_query, run_llm_semantic_lint
@@ -102,6 +103,8 @@ domains_app = typer.Typer(help="Inspect configured knowledge domains and backfil
 app.add_typer(domains_app, name="domains")
 concept_app = typer.Typer(help="Author standalone Concept Encyclopedia entries, discover candidates, and merge/archive noisy concepts.")
 app.add_typer(concept_app, name="concept")
+media_app = typer.Typer(help="Extract and backfill representative architecture figures for papers and articles.")
+app.add_typer(media_app, name="media")
 
 
 VaultOpt = Annotated[
@@ -1636,6 +1639,28 @@ def concept_archive(
     )
     console.print(f"[green]{msg}[/green] | Updated {len(res.rewritten_files)} referencing pages.")
     if rebuild_site:
+        build_editorial_site(vp)
+
+
+@media_app.command("backfill")
+def media_backfill(
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="Re-extract figures even for pages that already have one.")] = False,
+    rebuild_site: Annotated[bool, typer.Option("--site/--no-site", help="Rebuild Editorial Studio site after extraction.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Backfill 1 representative architecture figure for existing paper/source pages (0 LLM tokens)."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    z_storage = (Path(cfg.zotero.data_dir) / "storage") if cfg.zotero.data_dir else None
+    results = backfill_vault_figures(vp, zotero_storage_dir=z_storage, overwrite=overwrite)
+    ok_cnt = sum(1 for r in results if r["ok"])
+    for r in results:
+        if r["ok"]:
+            console.print(f"[green]Extracted[/green] `{r['slug']}` -> `{r['hero_image']}` ({r['source']}, {r['size']})")
+        else:
+            console.print(f"[dim]Skipped[/dim] `{r['slug']}` (no suitable figure found)")
+    console.print(f"[bold]Backfill complete:[/bold] {ok_cnt}/{len(results)} page(s) updated.")
+    if ok_cnt > 0 and rebuild_site:
         build_editorial_site(vp)
 
 

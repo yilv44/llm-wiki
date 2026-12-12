@@ -785,6 +785,13 @@ def _apply_compile_plan(
     zotero_key = job.raw_meta.get("zotero_key")
     authors = plan.authors or (job.raw_meta.get("authors") if isinstance(job.raw_meta.get("authors"), list) else [])
     year = plan.year or (job.raw_meta.get("year") if isinstance(job.raw_meta.get("year"), int) else None)
+    hero_image = str(job.raw_meta.get("hero_image") or "").strip() or None
+    hero_caption = str(job.raw_meta.get("hero_caption") or "").strip()
+    if hero_image and not (vault / hero_image).is_file():
+        hero_image = None
+    if hero_image:
+        from llm_wiki.media import inject_hero_image_markdown
+        primary_body = inject_hero_image_markdown(primary_body, hero_image, hero_caption)
 
     all_known_slugs = set(job.valid_slugs) | {slugify(c.slug) for c in eligible_concepts}
     clean_relations = _sanitize_relations(plan.relations, primary_slug, all_known_slugs)
@@ -805,6 +812,8 @@ def _apply_compile_plan(
         zotero_key=str(zotero_key) if zotero_key else None,
         authors=[str(a) for a in authors],
         year=year,
+        hero_image=hero_image,
+        hero_caption=hero_caption,
     )
     primary_out = write_wiki_page(vault, plan.primary_type, primary_slug, primary_fm, primary_body)
     primary_rel = to_posix_rel(vault, primary_out)

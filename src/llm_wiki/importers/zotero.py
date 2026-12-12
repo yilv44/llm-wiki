@@ -374,8 +374,19 @@ def export_zotero_paper_to_raw(paper: ZoteroPaper, vault_path: Path) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
 
     extracted_pdf = None
+    hero_image: str | None = None
+    hero_caption = ""
     if paper.pdf_path and paper.pdf_path.is_file():
         extracted_pdf = extract_pdf(paper.pdf_path)
+        try:
+            from llm_wiki.media import extract_hero_figure_from_pdf
+
+            fig = extract_hero_figure_from_pdf(paper.pdf_path, vault_path, slug)
+            if fig is not None:
+                hero_image = fig.rel_path
+                hero_caption = fig.caption
+        except Exception:
+            pass
 
     meta = {
         "source_type": "zotero_paper",
@@ -388,6 +399,8 @@ def export_zotero_paper_to_raw(paper: ZoteroPaper, vault_path: Path) -> Path:
         "collections": paper.collections,
         "tags": paper.tags,
         "pdf_path": str(paper.pdf_path) if paper.pdf_path else None,
+        "hero_image": hero_image,
+        "hero_caption": hero_caption or None,
         "imported_at": date.today().isoformat(),
     }
 

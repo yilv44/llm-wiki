@@ -80,6 +80,8 @@ def _serialize_pages(
                 "sources": fm.sources,
                 "authors": fm.authors,
                 "year": fm.year,
+                "hero_image": fm.hero_image,
+                "hero_caption": fm.hero_caption,
                 "project": fm.project,
                 "project_role": fm.project_role,
                 "supersedes": fm.supersedes,
@@ -121,6 +123,23 @@ def _copy_studio_assets(target_dir: Path) -> None:
         for existing in dst.iterdir():
             if existing.is_file() and existing.name not in expected_names:
                 existing.unlink()
+
+
+def _copy_wiki_media(vault: Path, target_dir: Path) -> None:
+    """Sync extracted paper/article figures from ``<vault>/wiki/assets/`` into ``<target_dir>/wiki-assets/``."""
+    src_dir = vault / "wiki" / "assets"
+    dst_dir = target_dir / "wiki-assets"
+    if not src_dir.is_dir():
+        return
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    expected: set[str] = set()
+    for src_file in src_dir.iterdir():
+        if src_file.is_file() and src_file.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}:
+            expected.add(src_file.name)
+            shutil.copy2(src_file, dst_dir / src_file.name)
+    for existing in dst_dir.iterdir():
+        if existing.is_file() and existing.name not in expected:
+            existing.unlink()
 
 
 def _render_index_html(vault_name: str, default_view: str) -> str:
@@ -183,6 +202,7 @@ def build_editorial_site(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     _copy_studio_assets(target_dir)
+    _copy_wiki_media(vault, target_dir)
     _write_data_bundle(target_dir, payload)
 
     index_html = target_dir / "index.html"

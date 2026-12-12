@@ -30,11 +30,14 @@
   </nav>
 
   <div class="masthead-actions">
+    <button class="studio-btn ask-trigger" id="open-ask" title="向个人知识库流式提问 (Ctrl+J)">
+      <span>✦ Ask Wiki</span>
+    </button>
     <button class="search-trigger" id="open-cmd">
       <span>搜索笔记、决策与概念…</span>
       <span class="kbd">Ctrl K</span>
     </button>
-    <button class="icon-btn" id="theme-toggle" title="切换纸墨亮色 / 曜石暗色">☾</button>
+    <button class="icon-btn" id="theme-toggle" title="切换清爽亮色 / 曜石暗色">☾</button>
   </div>
 </header>
 
@@ -98,11 +101,11 @@
     <canvas id="atlas-canvas"></canvas>
     <div class="atlas-legend">
       <strong style="font-size:12.5px;">Knowledge Topology</strong>
-      <div class="legend-row"><span class="mini-dot" style="background:#B85A3A"></span> Paper / Source</div>
-      <div class="legend-row"><span class="mini-dot" style="background:#2D6A54"></span> Concept</div>
-      <div class="legend-row"><span class="mini-dot" style="background:#44403C"></span> Project Active</div>
-      <div class="legend-row"><span class="mini-dot" style="background:#9A6700"></span> Synthesis</div>
-      <div class="legend-row"><span class="mini-dot" style="background:#8E7599"></span> Superseded Decision</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#EA580C"></span> Paper / Source</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#059669"></span> Concept</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#2563EB"></span> Project Active</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#D97706"></span> Synthesis</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#A855F7"></span> Superseded Decision</div>
       <div style="margin-top:8px;color:var(--ink-muted);font-size:11px;">滚轮缩放 · 拖拽平移 · 点击节点阅读</div>
     </div>
   </div>
@@ -232,6 +235,49 @@
   </div>
 </section>
 
+<!-- Ask Wiki Non-Blocking Streaming Drawer -->
+<aside class="ask-drawer" id="ask-drawer" aria-label="Ask Wiki">
+  <div class="ask-head">
+    <div class="ask-head-top">
+      <div class="ask-brand">
+        <span class="ask-brand-badge">✦</span>
+        <strong>Ask Wiki</strong>
+      </div>
+      <div class="ask-head-controls">
+        <div class="ask-mode-switch" id="ask-mode-switch" title="切换检索速度与深度">
+          <button class="ask-mode-btn active" data-fast="1">⚡ 极速</button>
+          <button class="ask-mode-btn" data-fast="0">🧠 深度</button>
+        </div>
+        <button class="dock-icon-btn" id="ask-wide-toggle" title="切换宽屏/常规">⤢</button>
+        <button class="dock-icon-btn" id="ask-clear" title="清空当前对话">↺</button>
+        <button class="dock-icon-btn" id="ask-close" title="关闭 (Esc)">✕</button>
+      </div>
+    </div>
+    <div class="ask-scope-row">
+      <select class="clean-select" id="ask-domain-sel" style="padding:3px 8px;font-size:11.8px;">
+        <option value="all">全部领域</option>
+      </select>
+      <div id="ask-pin-slot"></div>
+    </div>
+  </div>
+  <div class="ask-messages" id="ask-messages"></div>
+  <div class="ask-composer">
+    <textarea class="ask-input" id="ask-input" rows="2" placeholder="问知识库任何问题，Enter 发送 / Shift+Enter 换行…"></textarea>
+    <div class="ask-composer-actions">
+      <span style="font-size:11px;color:var(--ink-faint);">引用点击直接在左侧阅读 · Ctrl+J 开关</span>
+      <div style="display:flex;gap:6px;">
+        <button class="studio-btn" id="btn-ask-stop" style="display:none;padding:5px 11px;border-color:var(--rust);color:var(--rust);">■ 停止</button>
+        <button class="studio-btn primary" id="btn-ask-send" style="padding:5px 13px;">发送 ↵</button>
+      </div>
+    </div>
+  </div>
+</aside>
+
+<!-- Image Lightbox Modal -->
+<div class="lightbox-backdrop" id="img-lightbox">
+  <img id="img-lightbox-target" alt="放大预览" />
+</div>
+
 <!-- Global Floating Job Dock (persists across all views) -->
 <div class="floating-job-dock" id="floating-job-dock" aria-live="polite"></div>
 
@@ -328,6 +374,7 @@
 <script src="assets/js/chronicle.js"></script>
 <script src="assets/js/traces.js"></script>
 <script src="assets/js/radar.js"></script>
+<script src="assets/js/ask.js"></script>
 <script src="assets/js/main.js"></script>
 </body>
 </html>

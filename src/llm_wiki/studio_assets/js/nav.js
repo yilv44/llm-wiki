@@ -314,10 +314,10 @@
     let html = "";
     const singleType = railTypeFilter !== "all";
     const sections = [
-      ["sec:paper", "论文 Papers", "#B85A3A", papers, true],
-      ["sec:source", "文章 Sources", "#78716C", sources, true],
-      ["sec:synthesis", "综合 Synthesis", "#9A6700", syntheses, singleType],
-      ["sec:concept", "概念 Concepts", "#2D6A54", concepts, singleType],
+      ["sec:paper", "论文 Papers", "#EA580C", papers, true],
+      ["sec:source", "文章 Sources", "#0284C7", sources, true],
+      ["sec:synthesis", "综合 Synthesis", "#D97706", syntheses, singleType],
+      ["sec:concept", "概念 Concepts", "#059669", concepts, singleType],
     ];
     for (const [key, label, dot, arr, defOpen] of sections) {
       if (!arr.length) continue;
@@ -326,7 +326,7 @@
 
     for (const [projName, list] of projects.entries()) {
       const pKey = `proj:${projName}`;
-      html += renderGroup(pKey, `Project · ${projName}`, "#44403C", list.length, renderProjectBlock(pKey, projName, list, singleType), true);
+      html += renderGroup(pKey, `Project · ${projName}`, "#2563EB", list.length, renderProjectBlock(pKey, projName, list, singleType), true);
     }
     return html;
   }

@@ -358,3 +358,107 @@ def test_concept_encyclopedia_author_candidates_and_clean_merge_archive(tmp_path
     lint = run_deterministic_lint(vault)
     broken_errs = [i for i in lint.issues if i.code == "BROKEN_WIKILINK"]
     assert broken_errs == []
+
+
+def test_pdf_hero_figure_extraction_and_markdown_injection(tmp_path: Path) -> None:
+    import pymupdf
+    from llm_wiki.media import extract_hero_figure_from_pdf, inject_hero_image_markdown
+
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Media Test")
+
+    # Build a synthetic paper PDF with a vector diagram above "Figure 1: System Architecture Overview"
+    pdf_path = tmp_path / "sample_paper.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    page.draw_rect(pymupdf.Rect(90, 90, 260, 230), color=(0.15, 0.38, 0.92), fill=(0.92, 0.95, 1.0), width=2)
+    page.draw_rect(pymupdf.Rect(330, 90, 510, 230), color=(0.02, 0.59, 0.41), fill=(0.92, 0.99, 0.96), width=2)
+    page.draw_line(pymupdf.Point(260, 160), pymupdf.Point(330, 160), color=(0.1, 0.1, 0.1), width=2)
+    page.insert_text((115, 165), "Planner Engine", fontsize=12)
+    page.insert_text((360, 165), "Worker Pool", fontsize=12)
+    page.insert_text((90, 265), "Figure 1: System Architecture Overview of Distributed Planner.", fontsize=10)
+    doc.save(pdf_path)
+    doc.close()
+
+    fig = extract_hero_figure_from_pdf(pdf_path, vault, "dist-planner")
+    assert fig is not None
+    assert fig.source == "pdf_crop"
+    assert fig.rel_path == "wiki/assets/dist-planner-fig1.png"
+    assert "Architecture Overview" in fig.caption
+    assert (vault / fig.rel_path).is_file()
+    assert fig.width >= 320 and fig.height >= 140
+
+    md = inject_hero_image_markdown("# Dist Planner\n\n> TL;DR\n\n## Core\nBody\n", fig.rel_path, fig.caption)
+    assert "![](../assets/" not in md
+    assert "../assets/dist-planner-fig1.png)" in md
+    # Idempotent if already injected
+    assert inject_hero_image_markdown(md, fig.rel_path, fig.caption) == md
+
+
+def test_ask_query_focus_history_and_save_note(tmp_path: Path) -> None:
+    from llm_wiki.query import answer_query, save_query_answer
+
+    class _StreamMockLLM(BaseLLMClient):
+        model_name = "mock-stream"
+        last_prompt: str = ""
+
+        def generate_text(self, system_prompt: str, user_prompt: str) -> tuple[str, LLMUsage]:
+            self.last_prompt = user_prompt
+            return "回答引用 [[vllm-paper|vLLM]]。", LLMUsage(prompt_tokens=300, completion_tokens=80, total_tokens=380)
+
+        def generate_text_stream(self, system_prompt: str, user_prompt: str, on_chunk=None):
+            self.last_prompt = user_prompt
+            chunks = ["回答引用 ", "[[vllm-paper|vLLM]]", " 的分页机制。"]
+            if on_chunk:
+                for c in chunks:
+                    on_chunk(c)
+            return "".join(chunks), LLMUsage(
+                prompt_tokens=400, cache_hit_tokens=200, cache_miss_tokens=200, completion_tokens=60, total_tokens=460
+            )
+
+        def generate_json(self, system_prompt: str, user_prompt: str, schema: type[T]) -> tuple[T, LLMUsage]:
+            raise NotImplementedError
+
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Ask Test")
+    cfg = load_config(vault)
+    write_wiki_page(
+        vault,
+        "paper",
+        "vllm-paper",
+        PageFrontmatter(type="paper", title="vLLM Serving", domain="ai-infra", sources=["raw/papers/vllm.md"]),
+        "# vLLM Serving\n\nPagedAttention splits KV cache into fixed blocks.\n",
+    )
+    write_wiki_page(
+        vault,
+        "paper",
+        "mem-paper",
+        PageFrontmatter(type="paper", title="Memory Agent", domain="agent-memory", sources=["raw/papers/mem.md"]),
+        "# Memory Agent\n\nLong-term episodic memory retrieval.\n",
+    )
+    WikiStore(vault).rebuild()
+
+    mock_llm = _StreamMockLLM()
+    streamed: list[str] = []
+    qres = answer_query(
+        vault,
+        cfg,
+        "它怎么避免显存碎片？",
+        fast=True,
+        stream=True,
+        domain="ai-infra",
+        focus_slug="vllm-paper",
+        history=[{"role": "user", "content": "介绍一下 vLLM"}],
+        on_chunk=streamed.append,
+        llm_client=mock_llm,
+    )
+    assert "".join(streamed) == qres.answer
+    assert qres.pages_used[0].slug == "vllm-paper"
+    assert "Recent Conversation Context" in mock_llm.last_prompt
+    assert qres.est_cost_cny > 0
+
+    slug, rel = save_query_answer(vault, cfg, qres.question, qres.answer, [p.slug for p in qres.pages_used], domain="ai-infra")
+    assert rel.startswith("wiki/synthesis/")
+    saved = read_wiki_page(vault, vault / rel)
+    assert saved.frontmatter.domain == "ai-infra"
+    assert "[[vllm-paper|vLLM Serving]]" in saved.body

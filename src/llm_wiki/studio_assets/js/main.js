@@ -56,11 +56,20 @@
         e.preventDefault();
         const isOpen = document.getElementById("cmd-backdrop").classList.contains("open");
         isOpen ? S.nav.closeCmd() : S.nav.openCmd();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        S.ask?.toggleAskDrawer();
       } else if (e.key === "Escape") {
         S.nav.closeCmd();
         S.nav.closeConceptModal();
         S.traces.closeTraceDrawer();
+        S.ask?.closeAskDrawer();
+        document.getElementById("img-lightbox")?.classList.remove("open");
       }
+    });
+
+    document.getElementById("img-lightbox")?.addEventListener("click", () => {
+      document.getElementById("img-lightbox")?.classList.remove("open");
     });
 
     window.addEventListener("hashchange", () => {
@@ -82,6 +91,7 @@
     S.nav.bind();
     S.traces.bind();
     S.radar.bind();
+    S.ask?.bind();
 
     const defaultView = document.body.dataset.defaultView || "wiki";
     const defaultHash = defaultView === "traces" ? "#/traces" : (defaultView === "radar" ? "#/radar" : "");

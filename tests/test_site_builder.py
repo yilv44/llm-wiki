@@ -19,6 +19,11 @@ def test_editorial_site_builder_and_cli(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     init_vault(vault, vault_name="Editorial & <Test> Wiki")
 
+    # Add a hero figure asset to verify wiki-assets/ syncing & serialization
+    assets_dir = vault / "wiki" / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (assets_dir / "emem-paper-fig1.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
     write_wiki_page(
         vault,
         "paper",
@@ -31,6 +36,8 @@ def test_editorial_site_builder_and_cli(tmp_path: Path) -> None:
             tags=["memory", "graph"],
             authors=["Sizhe Zhou", "Jiawei Han"],
             year=2025,
+            hero_image="wiki/assets/emem-paper-fig1.png",
+            hero_caption="Figure 1: EMem architecture",
         ),
         "## Core Idea\n\nConnects to [[event-memory|Event Memory]] and escapes </script> safely.\n",
     )
@@ -125,13 +132,15 @@ def test_editorial_site_builder_and_cli(tmp_path: Path) -> None:
     assert by_slug["emem-paper"]["compiled_by"]["span_id"] == sp.span_id
     assert by_slug["demo-dec-old"]["status"] == "superseded"
     assert by_slug["demo-dec-old"]["superseded_by"] == "demo-dec-new"
+    assert by_slug["emem-paper"]["hero_image"] == "wiki/assets/emem-paper-fig1.png"
+    assert (index_html.parent / "wiki-assets" / "emem-paper-fig1.png").is_file()
 
     html_text = index_html.read_text(encoding="utf-8")
     assert "<title>Editorial &amp; &lt;Test&gt; Wiki</title>" in html_text
     assert 'data-default-view="wiki"' in html_text
     assert 'src="wiki-data.js"' in html_text
     assert "javascript:void(0)" not in html_text
-    for dom_id in ("radar-workbench", "radar-detail-pane", "floating-job-dock", "studio-toast"):
+    for dom_id in ("radar-workbench", "radar-detail-pane", "floating-job-dock", "studio-toast", "ask-drawer", "img-lightbox"):
         assert f'id="{dom_id}"' in html_text
 
     # Every local CSS/JS asset referenced by index.html must exist in output dir
@@ -147,6 +156,7 @@ def test_editorial_site_builder_and_cli(tmp_path: Path) -> None:
         "assets/js/chronicle.js",
         "assets/js/traces.js",
         "assets/js/radar.js",
+        "assets/js/ask.js",
         "assets/js/main.js",
     ):
         assert rel_asset in html_text

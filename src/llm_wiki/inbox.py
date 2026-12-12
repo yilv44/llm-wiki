@@ -528,9 +528,16 @@ def _fetch_arxiv_to_raw(vault_path: Path, arxiv_id: str, fallback_item: RadarIte
         year = int(published[:4]) if published and published[:4].isdigit() else None
 
         body_md = ""
-        # Try clean HTML from ar5iv first (fast, preserves equations/tables well)
+        hero_image: str | None = None
+        hero_caption = ""
+        slug = slugify(title, max_len=64)
+
+        from llm_wiki.media import extract_hero_figure_from_html, extract_hero_figure_from_pdf
+
+        # Try clean HTML from ar5iv first (fast, preserves equations/tables + clean <figure> diagrams)
         try:
-            r_html = client.get(f"https://ar5iv.labs.arxiv.org/html/{arxiv_id}")
+            ar5iv_url = f"https://ar5iv.labs.arxiv.org/html/{arxiv_id}"
+            r_html = client.get(ar5iv_url)
             if r_html.status_code == 200 and len(r_html.text) > 2000:
                 extracted = trafilatura.extract(
                     r_html.text,
@@ -540,11 +547,24 @@ def _fetch_arxiv_to_raw(vault_path: Path, arxiv_id: str, fallback_item: RadarIte
                 )
                 if extracted and len(extracted.strip()) > 1000:
                     body_md = extracted.strip()
+                try:
+                    fig = extract_hero_figure_from_html(
+                        r_html.text,
+                        ar5iv_url,
+                        vault_path,
+                        slug,
+                        source_tag="ar5iv",
+                    )
+                    if fig is not None:
+                        hero_image = fig.rel_path
+                        hero_caption = fig.caption
+                except Exception:
+                    pass
         except Exception:
             pass
 
-        # Fallback: download PDF and extract with pymupdf
-        if not body_md:
+        # Fallback: download PDF for text extraction and/or smart figure cropping
+        if not body_md or not hero_image:
             try:
                 r_pdf = client.get(f"https://arxiv.org/pdf/{arxiv_id}.pdf")
                 if r_pdf.status_code == 200 and r_pdf.content[:4] == b"%PDF":
@@ -552,14 +572,19 @@ def _fetch_arxiv_to_raw(vault_path: Path, arxiv_id: str, fallback_item: RadarIte
                         tf.write(r_pdf.content)
                         tmp_pdf = Path(tf.name)
                     try:
-                        pdf_res = extract_pdf(tmp_pdf)
-                        body_md = pdf_res.pages_markdown
+                        if not body_md:
+                            pdf_res = extract_pdf(tmp_pdf)
+                            body_md = pdf_res.pages_markdown
+                        if not hero_image:
+                            fig = extract_hero_figure_from_pdf(tmp_pdf, vault_path, slug)
+                            if fig is not None:
+                                hero_image = fig.rel_path
+                                hero_caption = fig.caption
                     finally:
                         tmp_pdf.unlink(missing_ok=True)
             except Exception:
                 pass
 
-    slug = slugify(title, max_len=64)
     dest = vault_path / "raw" / "papers" / f"{slug}.md"
     dest.parent.mkdir(parents=True, exist_ok=True)
     meta = {
@@ -569,6 +594,8 @@ def _fetch_arxiv_to_raw(vault_path: Path, arxiv_id: str, fallback_item: RadarIte
         "url": f"https://arxiv.org/abs/{arxiv_id}",
         "authors": authors,
         "year": year,
+        "hero_image": hero_image,
+        "hero_caption": hero_caption or None,
         "captured": date.today().isoformat(),
     }
     sections = [
@@ -624,6 +651,9 @@ def _stage_item_for_compile(vault_path: Path, item: RadarItem) -> Path:
                     markdown_body=fetched.markdown_body + "\n\n" + "\n\n".join(extra_notes),
                     author=fetched.author,
                     published=fetched.published,
+                    raw_html=fetched.raw_html,
+                    is_github_readme=fetched.is_github_readme,
+                    readme_base_url=fetched.readme_base_url,
                 )
             return save_web_to_raw(vault_path, fetched)
         except Exception:

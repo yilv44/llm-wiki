@@ -80,6 +80,11 @@
         return `<div class="callout callout-${k}"><div class="callout-title">${heading}</div>${bodyHtml}</div>`;
       }
     );
+    // 8. Rewrite Obsidian relative wiki/assets image paths to Studio's wiki-assets/ directory
+    html = html.replace(
+      /(<img\b[^>]*\bsrc=["'])(?:\.\.\/assets\/|\.\.\/\.\.\/wiki\/assets\/|wiki\/assets\/)([^"']+)(["'])/gi,
+      "$1wiki-assets/$2$3"
+    );
     return html;
   }
 
@@ -154,6 +159,19 @@
 
     // 3. Bind internal wikilinks & hover popovers
     bindWikilinks(container);
+
+    // 4. Bind click-to-zoom lightbox on all rendered figures/images
+    const lb = document.getElementById("img-lightbox");
+    const lbImg = document.getElementById("img-lightbox-target");
+    if (lb && lbImg) {
+      container.querySelectorAll("img").forEach(img => {
+        img.addEventListener("click", () => {
+          lbImg.src = img.src;
+          lbImg.alt = img.alt || "";
+          lb.classList.add("open");
+        });
+      });
+    }
   }
 
   S.md = { renderMarkdownHtml, enhanceArticleDom, bindWikilinks };

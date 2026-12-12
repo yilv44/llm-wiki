@@ -22,10 +22,10 @@
   ];
   const domains = Array.isArray(raw.domains) && raw.domains.length ? raw.domains : defaultDomains;
   const domainColors = {
-    "ai-infra": "#B85A3A",
-    "agentic-rl": "#6E5678",
-    "agent-memory": "#2D6A54",
-    "general": "#78716C",
+    "ai-infra": "#EA580C",
+    "agentic-rl": "#7C3AED",
+    "agent-memory": "#059669",
+    "general": "#0284C7",
   };
   const domainMap = new Map(domains.map(d => [d.id, d]));
 
@@ -84,11 +84,11 @@
   }
 
   function nodeColor(p) {
-    if (p.status === "superseded") return "#8E7599";
-    if (p.type === "paper" || p.type === "source") return "#B85A3A";
-    if (p.type === "concept") return "#2D6A54";
-    if (p.type === "synthesis") return "#9A6700";
-    return "#57534E";
+    if (p.status === "superseded") return "#A855F7";
+    if (p.type === "paper" || p.type === "source") return "#EA580C";
+    if (p.type === "concept") return "#059669";
+    if (p.type === "synthesis") return "#D97706";
+    return "#2563EB";
   }
 
   function phaseSortNum(p) {
