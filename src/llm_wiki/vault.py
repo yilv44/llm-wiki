@@ -310,11 +310,11 @@ def rebuild_index_md(vault_path: Path) -> Path:
         grouped[page.frontmatter.type].append(page)
 
     section_titles: list[tuple[PageType, str]] = [
-        ("project", "Projects"),
         ("paper", "Papers"),
-        ("concept", "Concepts"),
-        ("synthesis", "Synthesis & Comparisons"),
         ("source", "Sources"),
+        ("synthesis", "Synthesis & Comparisons"),
+        ("concept", "Concepts"),
+        ("project", "Projects"),
     ]
 
     role_order = {"overview": 0, "timeline": 1, "phase": 2, "decision": 3, "experiment": 4}
@@ -350,10 +350,12 @@ def rebuild_index_md(vault_path: Path) -> Path:
         for page in items:
             summary = page.frontmatter.summary.strip().replace("\n", " ")
             status_badge = " `[superseded]`" if page.frontmatter.status == "superseded" else ""
+            dom = (page.frontmatter.domain or "").strip()
+            dom_badge = f" `[{dom}]`" if dom and dom != "general" else ""
             tag_str = ""
             if page.frontmatter.tags:
                 tag_str = " " + " ".join(f"`#{t}`" for t in page.frontmatter.tags[:4])
-            line = f"- [[{page.slug}|{page.frontmatter.title}]]{status_badge}"
+            line = f"- [[{page.slug}|{page.frontmatter.title}]]{dom_badge}{status_badge}"
             if summary:
                 line += f" — {summary}"
             line += tag_str

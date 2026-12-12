@@ -10,6 +10,14 @@ from pydantic import BaseModel, Field
 PageType = Literal["paper", "concept", "source", "synthesis", "project"]
 PageStatus = Literal["draft", "active", "verified", "superseded"]
 ProjectRole = Literal["overview", "timeline", "phase", "decision", "experiment"]
+RelationType = Literal["extends", "compares", "applied_in", "supersedes"]
+ContentKind = Literal["paper", "engineering", "repo", "news"]
+
+
+class PageRelation(BaseModel):
+    type: RelationType
+    target: str = Field(description="Target page slug (no .md extension)")
+    note: str = Field(default="", description="Optional short phrase explaining the relation")
 
 PAGE_TYPE_TO_DIR: dict[PageType, str] = {
     "paper": "papers",
@@ -31,6 +39,9 @@ class PageFrontmatter(BaseModel):
     updated: str = Field(default_factory=lambda: date.today().isoformat())
     sources: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
+    domain: str = "general"
+    topic: str | None = None
+    relations: list[PageRelation] = Field(default_factory=list)
     zotero_key: str | None = None
     authors: list[str] = Field(default_factory=list)
     year: int | None = None
@@ -66,6 +77,9 @@ class ConceptUpdate(BaseModel):
 
 class CompilePlan(BaseModel):
     primary_type: Literal["paper", "source"] = "paper"
+    content_kind: ContentKind = "paper"
+    domain: str = Field(default="general", description="Primary domain id chosen from the provided Domain Registry")
+    topic: str | None = Field(default=None, description="Optional concise sub-topic slug (e.g. rl-training-framework)")
     primary_slug: str = Field(description="Filename slug without .md extension")
     primary_title: str
     primary_summary: str = Field(description="One-sentence TL;DR for wiki/index.md")
@@ -78,13 +92,17 @@ class CompilePlan(BaseModel):
             "explicit [[wikilinks]] to related concepts/papers, and source/page citations."
         )
     )
+    relations: list[PageRelation] = Field(
+        default_factory=list,
+        description="Up to 5 typed relations (extends / compares / applied_in / supersedes) pointing to existing slugs",
+    )
     concepts: list[ConceptUpdate] = Field(
         default_factory=list,
-        description="Up to 4 high-signal concepts to create or incrementally enrich",
+        description="0 to max_concepts genuinely reusable cross-article concepts (reuse existing slugs first; do not pad)",
     )
     synthesis_title: str | None = Field(
         default=None,
-        description="Optional title for a cross-source comparison note if this source strongly overlaps existing pages",
+        description="Leave null during normal single-source ingest unless explicitly requested",
     )
     synthesis_summary: str | None = None
     synthesis_body: str | None = None

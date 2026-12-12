@@ -5,11 +5,13 @@ from __future__ import annotations
 import http.server
 import json
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from llm_wiki.concepts import archive_or_merge_concept, author_concept_page
 from llm_wiki.config import load_config
 from llm_wiki.inbox import promote_radar_items, pull_gdocs_inbox, stage_inbox_item
 from llm_wiki.radar import RadarStore, fetch_daily_radar, load_radar_config
@@ -17,6 +19,17 @@ from llm_wiki.wechat import listen_wechat_forever, load_wechat_session, sync_wec
 
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 _ALLOWED_ORIGINS_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+_STAGE_STEP_MAP: dict[str, int] = {
+    "queued": 0,
+    "fetching": 1,
+    "preparing": 2,
+    "compiling": 3,
+    "indexing": 4,
+    "done": 4,
+    "error": 4,
+}
 
 
 class StudioJobState:
@@ -29,47 +42,159 @@ class StudioJobState:
         self.message: str = ""
         self.current: int = 0
         self.total: int = 0
+        self.stage: str = "idle"
+        self.step_index: int = 0
+        self.step_total: int = 0
+        self.started_at: float = 0.0
+        self.finished_at: float = 0.0
+        self.item_ids: list[str] = []
+        self.item_states: dict[str, dict[str, Any]] = {}
         self.results: list[dict[str, Any]] = []
         self.updated_at: str = ""
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            elapsed = 0.0
+            if self.started_at > 0:
+                end_ts = time.time() if self.status == "running" else (self.finished_at or time.time())
+                elapsed = max(0.0, round(end_ts - self.started_at, 1))
             return {
                 "status": self.status,
                 "kind": self.kind,
                 "message": self.message,
                 "current": self.current,
                 "total": self.total,
+                "stage": self.stage,
+                "step_index": self.step_index,
+                "step_total": self.step_total,
+                "started_at": self.started_at,
+                "elapsed_sec": elapsed,
+                "item_ids": list(self.item_ids),
+                "item_states": {k: dict(v) for k, v in self.item_states.items()},
                 "results": list(self.results),
                 "updated_at": self.updated_at,
             }
 
-    def try_start(self, kind: str, message: str, total: int = 0) -> bool:
+    def try_start(
+        self,
+        kind: str,
+        message: str,
+        total: int = 0,
+        *,
+        item_ids: list[str] | None = None,
+        item_titles: dict[str, str] | None = None,
+        step_total: int = 0,
+        stage: str = "queued",
+    ) -> bool:
         with self._lock:
             if self.status == "running":
                 return False
+            ids = list(dict.fromkeys(item_ids or []))
+            titles = item_titles or {}
             self.status = "running"
             self.kind = kind
             self.message = message
             self.current = 0
             self.total = total
+            self.stage = stage
+            self.step_index = _STAGE_STEP_MAP.get(stage, 0)
+            self.step_total = step_total
+            self.started_at = time.time()
+            self.finished_at = 0.0
+            self.item_ids = ids
+            self.item_states = {
+                iid: {
+                    "id": iid,
+                    "title": titles.get(iid, iid),
+                    "stage": "queued",
+                    "step_index": 0,
+                    "step_total": step_total or 4,
+                    "message": "排队中…",
+                    "slug": "",
+                    "error": "",
+                }
+                for iid in ids
+            }
             self.results = []
             self.updated_at = datetime.now().strftime("%H:%M:%S")
             return True
 
-    def update(self, current: int, total: int, message: str) -> None:
+    def update(
+        self,
+        current: int,
+        total: int,
+        message: str,
+        *,
+        stage: str | None = None,
+    ) -> None:
         with self._lock:
             self.current = current
             self.total = total
+            self.message = message
+            if stage:
+                self.stage = stage
+                self.step_index = _STAGE_STEP_MAP.get(stage, self.step_index)
+            self.updated_at = datetime.now().strftime("%H:%M:%S")
+
+    def update_item(self, item_id: str, stage: str, message: str) -> None:
+        with self._lock:
+            step_idx = _STAGE_STEP_MAP.get(stage, self.step_index)
+            entry = self.item_states.get(item_id)
+            if entry is None:
+                entry = {
+                    "id": item_id,
+                    "title": item_id,
+                    "stage": stage,
+                    "step_index": step_idx,
+                    "step_total": self.step_total or 4,
+                    "message": message,
+                    "slug": "",
+                    "error": "",
+                }
+                self.item_states[item_id] = entry
+            else:
+                entry["stage"] = stage
+                entry["step_index"] = step_idx
+                entry["message"] = message
+                if stage == "error":
+                    entry["error"] = message
+            self.stage = stage
+            self.step_index = step_idx
+            self.message = message
+            self.updated_at = datetime.now().strftime("%H:%M:%S")
+
+    def mark_non_error_stage(self, item_ids: list[str], stage: str, message: str) -> None:
+        with self._lock:
+            step_idx = _STAGE_STEP_MAP.get(stage, self.step_index)
+            for iid in item_ids:
+                entry = self.item_states.get(iid)
+                if entry and entry.get("stage") != "error":
+                    entry["stage"] = stage
+                    entry["step_index"] = step_idx
+                    entry["message"] = message
+            self.stage = stage
+            self.step_index = step_idx
             self.message = message
             self.updated_at = datetime.now().strftime("%H:%M:%S")
 
     def finish(self, message: str, results: list[dict[str, Any]] | None = None, *, error: bool = False) -> None:
         with self._lock:
             self.status = "error" if error else "done"
+            self.stage = "error" if error else "done"
+            if self.step_total:
+                self.step_index = self.step_total
             self.message = message
+            self.finished_at = time.time()
             if results is not None:
                 self.results = results
+                for r in results:
+                    rid = str(r.get("id") or "")
+                    if rid and rid in self.item_states:
+                        self.item_states[rid]["stage"] = "done" if r.get("ok") else "error"
+                        self.item_states[rid]["step_index"] = self.item_states[rid].get("step_total") or 4
+                        self.item_states[rid]["slug"] = str(r.get("slug") or "")
+                        self.item_states[rid]["error"] = str(r.get("error") or "")
+                        self.item_states[rid]["message"] = "已编译入库" if r.get("ok") else str(r.get("error") or "编译失败")
             self.updated_at = datetime.now().strftime("%H:%M:%S")
 
 
@@ -135,12 +260,16 @@ def create_studio_server(
             parsed = urlparse(origin)
             return (parsed.hostname or "").lower() in _ALLOWED_ORIGINS_HOSTS
 
+        def end_headers(self) -> None:
+            # Prevent browser from caching stale index.html or wiki-data.js after live compiles
+            self.send_header("Cache-Control", "no-store, must-revalidate")
+            super().end_headers()
+
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -250,11 +379,31 @@ def create_studio_server(
                 return
 
             if parsed.path == "/api/radar/promote":
-                ids = [str(x) for x in (body.get("ids") or []) if str(x).strip()]
+                ids = list(dict.fromkeys(str(x).strip() for x in (body.get("ids") or []) if str(x).strip()))
                 if not ids:
                     self._send_json(400, {"ok": False, "error": "No item IDs provided"})
                     return
-                if not job_state.try_start("promote", f"准备编译 {len(ids)} 条选中内容…", total=len(ids)):
+                rstore = RadarStore(vault)
+                item_titles: dict[str, str] = {}
+                for iid in ids:
+                    found = rstore.find_item(iid)
+                    if found:
+                        item_titles[iid] = found[1].title
+                first_title = item_titles.get(ids[0], ids[0])
+                start_msg = (
+                    f"准备编译：{first_title[:48]}"
+                    if len(ids) == 1
+                    else f"准备批量编译 {len(ids)} 条选中内容…"
+                )
+                if not job_state.try_start(
+                    "promote",
+                    start_msg,
+                    total=len(ids),
+                    item_ids=ids,
+                    item_titles=item_titles,
+                    step_total=4,
+                    stage="fetching",
+                ):
                     self._send_json(409, {"ok": False, "error": "Another task is already running", "job": job_state.snapshot()})
                     return
 
@@ -266,7 +415,9 @@ def create_studio_server(
                             cfg,
                             ids,
                             progress_cb=lambda cur, tot, msg: job_state.update(cur, tot, msg),
+                            item_stage_cb=lambda iid, stg, msg: job_state.update_item(iid, stg, msg),
                         )
+                        job_state.mark_non_error_stage(ids, "indexing", "正在同步站点数据与搜索索引…")
                         _rebuild_site()
                         ok_cnt = sum(1 for o in outcomes if o.ok)
                         fail_cnt = len(outcomes) - ok_cnt
@@ -408,6 +559,68 @@ def create_studio_server(
 
                 threading.Thread(target=_run_pull_wechat, daemon=True).start()
                 self._send_json(202, {"ok": True, "job": job_state.snapshot()})
+                return
+
+            if parsed.path == "/api/concept/author":
+                topic = str(body.get("topic") or body.get("title") or "").strip()
+                slug_arg = str(body.get("slug") or "").strip() or None
+                domain_arg = str(body.get("domain") or "").strip() or None
+                notes_arg = str(body.get("notes") or "").strip()
+                if not topic and not slug_arg:
+                    self._send_json(400, {"ok": False, "error": "Missing concept topic or slug"})
+                    return
+                label = topic or slug_arg or "concept"
+                if not job_state.try_start("concept", f"正在精写概念百科：{label}…", total=1):
+                    self._send_json(
+                        409,
+                        {"ok": False, "error": "Another task is already running", "job": job_state.snapshot()},
+                    )
+                    return
+
+                def _run_concept_author() -> None:
+                    try:
+                        cfg = load_config(vault)
+                        res = author_concept_page(
+                            vault,
+                            cfg,
+                            topic or (slug_arg or ""),
+                            slug=slug_arg,
+                            domain=domain_arg,
+                            notes=notes_arg,
+                        )
+                        _rebuild_site()
+                        verb = "百科重写完成" if res.rewritten else "概念百科已生成"
+                        job_state.finish(
+                            f"{verb}：{res.title}",
+                            results=[{"id": res.slug, "title": res.title, "ok": True, "slug": res.slug}],
+                        )
+                    except Exception as exc:
+                        job_state.finish(f"概念生成失败：{exc}", error=True)
+
+                threading.Thread(target=_run_concept_author, daemon=True).start()
+                self._send_json(202, {"ok": True, "job": job_state.snapshot()})
+                return
+
+            if parsed.path == "/api/concept/archive":
+                slug_arg = str(body.get("slug") or "").strip()
+                merge_into = str(body.get("merge_into") or "").strip() or None
+                if not slug_arg:
+                    self._send_json(400, {"ok": False, "error": "Missing concept slug"})
+                    return
+                try:
+                    res = archive_or_merge_concept(vault, slug_arg, merge_into=merge_into)
+                    _rebuild_site()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "removed_slug": res.removed_slug,
+                            "merged_into": res.merged_into,
+                            "rewritten_count": len(res.rewritten_files),
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
             self._send_json(404, {"ok": False, "error": "Unknown API endpoint"})

@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>__SITE_TITLE__</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Noto+Serif+SC:wght@500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <link rel="stylesheet" href="assets/styles/base.css" />
+  <link rel="stylesheet" href="assets/styles/wiki.css" />
+  <link rel="stylesheet" href="assets/styles/views.css" />
+</head>
+<body data-default-view="__DEFAULT_VIEW__">
+
+<header class="masthead">
+  <div class="brand" id="brand-home">
+    <div class="brand-mark">W</div>
+    <span class="brand-title" id="brand-name">Research Wiki</span>
+    <span class="brand-meta" id="brand-stats"></span>
+  </div>
+
+  <nav class="nav-tabs" id="main-tabs">
+    <button class="nav-tab active" data-view="wiki">Knowledge <span class="nav-count" id="cnt-wiki"></span></button>
+    <button class="nav-tab" data-view="radar" id="tab-radar">Radar <span class="nav-count" id="cnt-radar"></span></button>
+    <button class="nav-tab" data-view="chronicle" id="tab-chronicle">Chronicle <span class="nav-count" id="cnt-chronicle"></span></button>
+    <button class="nav-tab" data-view="atlas">Atlas</button>
+    <button class="nav-tab" data-view="traces">Traces <span class="nav-count" id="cnt-traces"></span></button>
+  </nav>
+
+  <div class="masthead-actions">
+    <button class="search-trigger" id="open-cmd">
+      <span>搜索笔记、决策与概念…</span>
+      <span class="kbd">Ctrl K</span>
+    </button>
+    <button class="icon-btn" id="theme-toggle" title="切换纸墨亮色 / 曜石暗色">☾</button>
+  </div>
+</header>
+
+<!-- VIEW 1: 3-Column Editorial Knowledge Studio -->
+<section class="view-section active" id="view-wiki">
+  <div class="wiki-layout">
+    <aside class="left-rail">
+      <div class="rail-top">
+        <input type="search" class="rail-filter" id="rail-filter" placeholder="筛选目录…" />
+        <button class="rail-collapse-btn" id="rail-new-concept" title="新建概念百科精讲页" style="display:none;">＋</button>
+        <button class="rail-collapse-btn" id="rail-collapse-all" title="一键折叠全部目录">⊟</button>
+      </div>
+      <div class="rail-mode-switch" id="rail-mode-switch">
+        <button class="rail-mode-btn active" data-mode="domain">按领域</button>
+        <button class="rail-mode-btn" data-mode="type">按类型</button>
+      </div>
+      <div class="rail-tabs" id="rail-tabs"></div>
+      <div id="nav-tree"></div>
+    </aside>
+
+    <main class="center-sheet">
+      <article class="article-wrap" id="article-wrap"></article>
+    </main>
+
+    <aside class="right-rail">
+      <div class="rail-card">
+        <div class="rail-title">
+          <span>Local Graph</span>
+          <a href="#/atlas" id="jump-atlas" style="color:var(--accent);text-decoration:none;font-size:11px;text-transform:none;">全屏星图 →</a>
+        </div>
+        <div class="graph-box"><canvas id="local-graph"></canvas></div>
+      </div>
+
+      <div class="rail-card" id="toc-card">
+        <div class="rail-title"><span>On This Page</span></div>
+        <ul class="toc-list" id="toc-list"></ul>
+      </div>
+
+      <div class="rail-card" id="backlinks-card">
+        <div class="rail-title"><span>Connections</span><span id="backlinks-cnt"></span></div>
+        <div id="backlinks-list"></div>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<!-- VIEW 2: Project Evolution Chronicle -->
+<section class="view-section" id="view-chronicle">
+  <div class="container-wide">
+    <div class="section-hero">
+      <h1 id="chronicle-title">Project Evolution Chronicle</h1>
+      <p id="chronicle-sub">按时间轴完整复盘阶段里程碑、当前生效决策（Active）与已被推翻的历史方案（Superseded）。</p>
+    </div>
+    <div id="chronicle-body"></div>
+  </div>
+</section>
+
+<!-- VIEW 3: Full Interactive Knowledge Atlas -->
+<section class="view-section" id="view-atlas">
+  <div class="atlas-wrap">
+    <canvas id="atlas-canvas"></canvas>
+    <div class="atlas-legend">
+      <strong style="font-size:12.5px;">Knowledge Topology</strong>
+      <div class="legend-row"><span class="mini-dot" style="background:#B85A3A"></span> Paper / Source</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#2D6A54"></span> Concept</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#44403C"></span> Project Active</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#9A6700"></span> Synthesis</div>
+      <div class="legend-row"><span class="mini-dot" style="background:#8E7599"></span> Superseded Decision</div>
+      <div style="margin-top:8px;color:var(--ink-muted);font-size:11px;">滚轮缩放 · 拖拽平移 · 点击节点阅读</div>
+    </div>
+  </div>
+</section>
+
+<!-- VIEW 4: Editorial DeepSeek Trace Observatory -->
+<section class="view-section" id="view-traces">
+  <div class="container-wide">
+    <div class="section-hero">
+      <h1>LLM Trace Observatory</h1>
+      <p>全链路记录每次编译、规划与检索路由的 Token 账本、DeepSeek KV-Cache 命中率与原始上下文。</p>
+    </div>
+
+    <div class="kpi-strip" id="trace-kpis"></div>
+
+    <div class="trace-toolbar">
+      <div class="filter-pills" id="trace-op-pills">
+        <button class="filter-pill active" data-op="">All</button>
+        <button class="filter-pill" data-op="ingest">ingest</button>
+        <button class="filter-pill" data-op="query">query</button>
+        <button class="filter-pill" data-op="project-plan">project-plan</button>
+        <button class="filter-pill" data-op="project-compile">project-compile</button>
+        <button class="filter-pill" data-op="radar">radar</button>
+        <button class="filter-pill" data-op="inbox">inbox</button>
+        <button class="filter-pill" data-op="lint">lint</button>
+      </div>
+      <select class="clean-select" id="trace-status-sel">
+        <option value="">Status: All</option>
+        <option value="ok">ok</option>
+        <option value="retry">retry</option>
+        <option value="error">error</option>
+      </select>
+      <input type="search" class="clean-input" id="trace-search" placeholder="筛选 target / model / span_id / 产出页面…" style="flex:1;min-width:240px;" />
+    </div>
+
+    <div class="trace-table-card">
+      <table class="trace-table">
+        <thead>
+          <tr>
+            <th>Timestamp</th>
+            <th>Operation</th>
+            <th>Target</th>
+            <th>Model</th>
+            <th>Status</th>
+            <th>Latency</th>
+            <th>Tokens · Cache</th>
+            <th>Cost</th>
+          </tr>
+        </thead>
+        <tbody id="trace-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- VIEW 5: Daily Radar & Inbox Triage Workbench -->
+<section class="view-section" id="view-radar">
+  <div class="radar-shell">
+    <div class="radar-header-bar">
+      <div class="radar-header-left">
+        <h1 class="radar-page-title">Daily Radar</h1>
+        <div class="radar-kpi-strip" id="radar-kpi-strip"></div>
+      </div>
+      <div class="radar-actions">
+        <span class="mode-pill" id="radar-mode-pill">静态只读（运行 wiki site serve 开启网页编译）</span>
+        <button class="studio-btn" id="btn-radar-fetch" disabled>↻ 抓雷达</button>
+        <button class="studio-btn" id="btn-pull-wechat" disabled>↓ 同步微信</button>
+        <button class="studio-btn" id="btn-pull-gdoc" disabled>↓ Google 文档</button>
+        <button class="studio-btn" id="btn-toggle-inbox" disabled>＋ 投喂</button>
+        <button class="studio-btn primary" id="btn-radar-promote" disabled>编译选中 (0)</button>
+        <button class="studio-btn" id="btn-radar-dismiss" disabled>忽略选中</button>
+      </div>
+    </div>
+
+    <div class="inbox-composer" id="inbox-composer">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;">
+        <strong style="font-size:13.5px;">随手投喂（支持任意链接、公众号正文摘录或截图识别文本，自动溯源一手论文 / GitHub）</strong>
+        <button class="studio-btn" id="btn-close-inbox" style="padding:3px 9px;">收起</button>
+      </div>
+      <input type="text" class="clean-input" id="inbox-title-input" placeholder="可选标题提示（留空自动识别）…" style="width:100%;margin-bottom:8px;" />
+      <textarea class="inbox-textarea" id="inbox-text-input" placeholder="粘贴文章链接、公众号片段、论文标题/arXiv 号或随手笔记…"></textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:12px;flex-wrap:wrap;">
+        <label style="font-size:12.5px;color:var(--ink-secondary);display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="inbox-compile-now" /> 溯源后直接编译入正式 Wiki（不勾则先加入候选池）
+        </label>
+        <button class="studio-btn primary" id="btn-inbox-submit">提交溯源</button>
+      </div>
+    </div>
+
+    <div class="radar-filter-bar">
+      <div class="filter-pills" id="radar-cat-pills">
+        <button class="filter-pill active" data-cat="all">全部 <span class="pill-cnt" data-cat-cnt="all"></span></button>
+        <button class="filter-pill" data-cat="inbox">📥 投喂 <span class="pill-cnt" data-cat-cnt="inbox"></span></button>
+        <button class="filter-pill" data-cat="ai_infra">AI Infra <span class="pill-cnt" data-cat-cnt="ai_infra"></span></button>
+        <button class="filter-pill" data-cat="agentic_rl">Agentic RL <span class="pill-cnt" data-cat-cnt="agentic_rl"></span></button>
+        <button class="filter-pill" data-cat="paper">Paper <span class="pill-cnt" data-cat-cnt="paper"></span></button>
+        <button class="filter-pill" data-cat="tech_blog">Tech Blog <span class="pill-cnt" data-cat-cnt="tech_blog"></span></button>
+        <button class="filter-pill" data-cat="industry_news">News <span class="pill-cnt" data-cat-cnt="industry_news"></span></button>
+      </div>
+      <select class="clean-select" id="radar-tier-sel" title="按信号强度快速过滤">
+        <option value="all">信号：全部分层</option>
+        <option value="featured">🔥 仅精选 (≥ 7.5)</option>
+        <option value="industry_high">🏭 仅工业界强信号</option>
+      </select>
+      <select class="clean-select" id="radar-date-sel">
+        <option value="all">日期：全部</option>
+      </select>
+      <select class="clean-select" id="radar-status-sel">
+        <option value="pending">待审 Pending</option>
+        <option value="all">全部状态</option>
+        <option value="ingested">已入库 Ingested</option>
+        <option value="dismissed">已忽略 Dismissed</option>
+        <option value="error">出错 Error</option>
+      </select>
+      <input type="search" class="clean-input" id="radar-search" placeholder="筛选标题、摘要、标签…" style="flex:1;min-width:165px;" />
+      <div class="radar-layout-switch" id="radar-layout-toggle" title="切换分屏工作台或卡片流">
+        <button class="layout-btn active" data-layout="split">分屏</button>
+        <button class="layout-btn" data-layout="cards">卡片</button>
+      </div>
+      <button class="studio-btn" id="btn-radar-sel-all" style="padding:5px 10px;">全选</button>
+    </div>
+
+    <div class="radar-workbench" id="radar-workbench">
+      <div class="radar-list-col" id="radar-list"></div>
+      <aside class="radar-detail-col" id="radar-detail-pane"></aside>
+    </div>
+  </div>
+</section>
+
+<!-- Global Floating Job Dock (persists across all views) -->
+<div class="floating-job-dock" id="floating-job-dock" aria-live="polite"></div>
+
+<!-- Lightweight Studio Toast -->
+<div class="studio-toast" id="studio-toast" role="status" aria-live="polite"></div>
+
+<!-- Slide-Over Trace Inspector Drawer -->
+<div class="drawer-backdrop" id="drawer-backdrop"></div>
+<aside class="drawer" id="trace-drawer">
+  <div class="drawer-head">
+    <div>
+      <h2 class="drawer-title" id="dr-title">Span Inspector</h2>
+      <div class="drawer-pills" id="dr-pills"></div>
+    </div>
+    <button class="icon-btn" id="dr-close" title="关闭 (Esc)">✕</button>
+  </div>
+  <div class="output-links" id="dr-outputs"></div>
+  <div class="drawer-body">
+    <div class="drawer-pane">
+      <div class="pane-toolbar">
+        <div>
+          <button class="seg-btn active" data-left="user">User Prompt</button>
+          <button class="seg-btn" data-left="system">System Prompt</button>
+        </div>
+        <div>
+          <button class="seg-btn" id="toggle-left-render">Rendered</button>
+          <button class="seg-btn" id="copy-left">Copy</button>
+        </div>
+      </div>
+      <div class="pane-scroll" id="dr-left"></div>
+    </div>
+    <div class="drawer-pane">
+      <div class="pane-toolbar">
+        <div>
+          <button class="seg-btn active" data-right="response">Response</button>
+          <button class="seg-btn" data-right="reasoning">Reasoning</button>
+          <button class="seg-btn" data-right="error">Error</button>
+        </div>
+        <div>
+          <button class="seg-btn active" id="toggle-right-pretty">Formatted</button>
+          <button class="seg-btn" id="copy-right">Copy</button>
+        </div>
+      </div>
+      <div class="pane-scroll" id="dr-right"></div>
+    </div>
+  </div>
+</aside>
+
+<!-- Hover Wikilink Popover -->
+<div class="hover-popover" id="hover-popover"></div>
+
+<!-- Ctrl+K Command Palette -->
+<div class="cmd-backdrop" id="cmd-backdrop">
+  <div class="cmd-modal">
+    <input type="text" class="cmd-input" id="cmd-input" placeholder="输入关键词搜索标题、摘要、标签或正文… (↑↓ 选择，Enter 跳转)" />
+    <div class="cmd-results" id="cmd-results"></div>
+  </div>
+</div>
+
+<!-- Concept Encyclopedia Author Modal -->
+<div class="cmd-backdrop" id="concept-modal-backdrop">
+  <div class="cmd-modal" style="padding:18px 20px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <strong style="font-size:15px;">新建概念百科精讲页</strong>
+      <button class="icon-btn" id="concept-modal-close" title="关闭">✕</button>
+    </div>
+    <p style="font-size:12.5px;color:var(--ink-muted);margin:0 0 12px;">
+      结合通用原理与你知识库中的已有文献，按「本质 → 痛点 → 机制 → 权衡 → 辨析 → 库内案例」7 段精写（约 10–18 秒，单篇约 ¥0.01）。
+    </p>
+    <input type="text" class="clean-input" id="concept-topic-input" placeholder="概念名称（例如：PagedAttention、Colocation 放置策略、GRPO）…" style="width:100%;margin-bottom:8px;" />
+    <select class="clean-select" id="concept-domain-sel" style="width:100%;margin-bottom:8px;"></select>
+    <textarea class="inbox-textarea" id="concept-notes-input" placeholder="可选：你最想搞懂的问题或对比角度…" style="min-height:68px;margin-bottom:12px;"></textarea>
+    <div id="concept-modal-status" style="font-size:12.5px;color:var(--ink-muted);margin-bottom:10px;display:none;"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button class="studio-btn" id="concept-modal-cancel">取消</button>
+      <button class="studio-btn primary" id="concept-modal-submit">生成概念百科</button>
+    </div>
+  </div>
+</div>
+
+<!-- Vault Payload + External Renderers (graceful offline fallback) -->
+<script src="wiki-data.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@14.1.3/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.0/dist/mermaid.min.js"></script>
+
+<!-- Modular Studio Application -->
+<script src="assets/js/state.js"></script>
+<script src="assets/js/markdown.js"></script>
+<script src="assets/js/nav.js"></script>
+<script src="assets/js/wiki.js"></script>
+<script src="assets/js/atlas.js"></script>
+<script src="assets/js/chronicle.js"></script>
+<script src="assets/js/traces.js"></script>
+<script src="assets/js/radar.js"></script>
+<script src="assets/js/main.js"></script>
+</body>
+</html>

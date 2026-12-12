@@ -128,8 +128,34 @@ def test_editorial_site_builder_and_cli(tmp_path: Path) -> None:
 
     html_text = index_html.read_text(encoding="utf-8")
     assert "<title>Editorial &amp; &lt;Test&gt; Wiki</title>" in html_text
+    assert 'data-default-view="wiki"' in html_text
     assert 'src="wiki-data.js"' in html_text
     assert "javascript:void(0)" not in html_text
+    for dom_id in ("radar-workbench", "radar-detail-pane", "floating-job-dock", "studio-toast"):
+        assert f'id="{dom_id}"' in html_text
+
+    # Every local CSS/JS asset referenced by index.html must exist in output dir
+    for rel_asset in (
+        "assets/styles/base.css",
+        "assets/styles/wiki.css",
+        "assets/styles/views.css",
+        "assets/js/state.js",
+        "assets/js/markdown.js",
+        "assets/js/nav.js",
+        "assets/js/wiki.js",
+        "assets/js/atlas.js",
+        "assets/js/chronicle.js",
+        "assets/js/traces.js",
+        "assets/js/radar.js",
+        "assets/js/main.js",
+    ):
+        assert rel_asset in html_text
+        assert (index_html.parent / rel_asset).is_file(), f"Missing copied asset: {rel_asset}"
+
+    # Default view parameter sets data-default-view cleanly
+    radar_dir = tmp_path / "radar-site"
+    radar_html, _, _ = build_editorial_site(vault, out_dir=radar_dir, default_view="radar")
+    assert 'data-default-view="radar"' in radar_html.read_text(encoding="utf-8")
 
     # Exporting with trace_limit=0 omits all trace spans/blobs
     no_trace_dir = tmp_path / "public-site"

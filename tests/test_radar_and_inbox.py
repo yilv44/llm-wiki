@@ -148,20 +148,28 @@ def test_radar_store_markdown_checklist_and_promote(tmp_path: Path) -> None:
     checked_ids = parse_checked_ids_from_markdown(md_path)
     assert checked_ids == [item.id]
 
-    # Promote with fake LLM compiler
-    outcomes = promote_radar_items(vault, cfg, checked_ids, llm_client=_FakeCompileLLM())
+    # Promote with fake LLM compiler and verify 4-stage item_stage_cb events
+    emitted_stages: list[tuple[str, str]] = []
+    outcomes = promote_radar_items(
+        vault,
+        cfg,
+        checked_ids,
+        llm_client=_FakeCompileLLM(),
+        item_stage_cb=lambda iid, stage, _msg: emitted_stages.append((iid, stage)),
+    )
     assert len(outcomes) == 1
     assert outcomes[0].ok is True
     assert outcomes[0].ingested_slug == "vllm-kv-offload-release"
+    assert [s for _iid, s in emitted_stages] == ["fetching", "preparing", "compiling", "indexing"]
 
     found = store.find_item(item.id)
     assert found is not None
     assert found[1].status == "ingested"
     assert found[1].ingested_slug == "vllm-kv-offload-release"
 
-    # Build Editorial Studio and verify radar items are embedded
+    # Build Editorial Studio and verify radar items are embedded (auto_create_concepts=False emits only primary page)
     index_html, page_cnt, _ = build_editorial_site(vault)
-    assert page_cnt >= 2
+    assert page_cnt == 1
     data_js = (index_html.parent / "wiki-data.js").read_text(encoding="utf-8")
     assert item.id in data_js
     assert "vllm-kv-offload-release" in data_js
@@ -347,3 +355,51 @@ def test_gdoc_id_extraction_and_pull_saves_config(tmp_path: Path) -> None:
     assert doc_id2 == sample_id
     assert len(added2) == 0
     assert skipped2 == 1
+
+
+def test_studio_job_state_tracks_staged_item_progress() -> None:
+    from llm_wiki.studio_server import StudioJobState
+
+    js = StudioJobState()
+    assert js.try_start(
+        "promote",
+        "准备编译 2 条",
+        total=2,
+        item_ids=["rd_1", "rd_2"],
+        item_titles={"rd_1": "Paper A", "rd_2": "Blog B"},
+        step_total=4,
+        stage="fetching",
+    )
+    # Second concurrent start is rejected
+    assert not js.try_start("promote", "duplicate", total=1)
+
+    js.update_item("rd_1", "compiling", "DeepSeek 编译中…")
+    snap = js.snapshot()
+    assert snap["status"] == "running"
+    assert snap["stage"] == "compiling"
+    assert snap["step_index"] == 3
+    assert snap["step_total"] == 4
+    assert snap["item_ids"] == ["rd_1", "rd_2"]
+    assert snap["item_states"]["rd_1"]["stage"] == "compiling"
+    assert snap["item_states"]["rd_1"]["step_index"] == 3
+    assert snap["item_states"]["rd_2"]["stage"] == "queued"
+    assert snap["elapsed_sec"] >= 0.0
+
+    js.update_item("rd_2", "error", "fetch failed")
+    js.mark_non_error_stage(["rd_1", "rd_2"], "indexing", "重建站点中…")
+    snap2 = js.snapshot()
+    assert snap2["item_states"]["rd_1"]["stage"] == "indexing"
+    assert snap2["item_states"]["rd_2"]["stage"] == "error"
+
+    js.finish(
+        "编译完成：成功 1 条，失败 1 条",
+        results=[
+            {"id": "rd_1", "title": "Paper A", "ok": True, "slug": "paper-a", "error": ""},
+            {"id": "rd_2", "title": "Blog B", "ok": False, "slug": "", "error": "fetch failed"},
+        ],
+    )
+    final_snap = js.snapshot()
+    assert final_snap["status"] == "done"
+    assert final_snap["item_states"]["rd_1"]["stage"] == "done"
+    assert final_snap["item_states"]["rd_1"]["slug"] == "paper-a"
+    assert final_snap["item_states"]["rd_2"]["stage"] == "error"

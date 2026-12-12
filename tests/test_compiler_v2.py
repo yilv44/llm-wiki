@@ -1,0 +1,360 @@
+"""Tests for Compiler v2: reference stripping, dynamic catalog, domains, typed relations, and batch compile."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TypeVar
+
+from pydantic import BaseModel
+
+from llm_wiki.compiler import (
+    _build_stable_catalog,
+    _prepare_raw_excerpt,
+    _strip_low_value_tail,
+    backfill_vault_domains,
+    compile_raw_batch,
+    compile_raw_file,
+    infer_domain,
+)
+from llm_wiki.concepts import (
+    ConceptEncyclopediaPlan,
+    archive_or_merge_concept,
+    author_concept_page,
+    suggest_concept_candidates,
+)
+from llm_wiki.config import load_config
+from llm_wiki.lint import run_deterministic_lint
+from llm_wiki.llm.base import BaseLLMClient
+from llm_wiki.models import (
+    CompilePlan,
+    ConceptUpdate,
+    LLMUsage,
+    PageFrontmatter,
+    PageRelation,
+)
+from llm_wiki.site_builder import build_editorial_site
+from llm_wiki.store import WikiStore
+from llm_wiki.vault import init_vault, read_wiki_page, write_project_page, write_wiki_page
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class _RecordingMockLLM(BaseLLMClient):
+    model_name = "mock-deepseek"
+
+    def __init__(self, plans_by_hint: dict[str, CompilePlan]) -> None:
+        self.plans_by_hint = plans_by_hint
+        self.captured_prompts: list[str] = []
+
+    def generate_text(self, system_prompt: str, user_prompt: str) -> tuple[str, LLMUsage]:
+        return "ok", LLMUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+
+    def generate_json(self, system_prompt: str, user_prompt: str, schema: type[T]) -> tuple[T, LLMUsage]:
+        self.captured_prompts.append(user_prompt)
+        for hint, plan in self.plans_by_hint.items():
+            if hint in user_prompt:
+                return plan, LLMUsage(prompt_tokens=1000, cache_hit_tokens=500, completion_tokens=300, total_tokens=1300)  # type: ignore[return-value]
+        raise AssertionError(f"No mock plan matched prompt: {user_prompt[:200]}")
+
+
+def test_strip_references_preserves_conclusion_and_zotero_notes() -> None:
+    zotero = "## My Zotero Highlights & Notes\n\n- [p.2] Critical highlight on KV cache.\n\n"
+    body = "## Paper Text\n\n" + ("Method and experiments text. " * 300) + "\n\n## Conclusion\n\nKey takeaway!\n\n"
+    refs = "## References\n\n" + ("[1] Author et al. 2024. Some long bibliography entry.\n" * 400)
+    captured = "\n\n## Captured Context\n\nUser forwarded note."
+    raw = zotero + body + refs + captured
+
+    stripped = _strip_low_value_tail(raw)
+    assert "Critical highlight on KV cache" in stripped
+    assert "Key takeaway!" in stripped
+    assert "User forwarded note." in stripped
+    assert "Some long bibliography entry." not in stripped
+    assert len(stripped) < len(raw) * 0.5
+
+    excerpt = _prepare_raw_excerpt(raw, max_chars=25000, strip_references=True)
+    assert "Key takeaway!" in excerpt
+    assert "Some long bibliography entry." not in excerpt
+
+
+def test_stable_catalog_never_truncated_by_large_project_section(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Catalog Test")
+    cfg = load_config(vault)
+
+    # Create 50 verbose project pages that would have pushed Concepts/Papers past 12k chars in old index.md
+    for i in range(50):
+        write_project_page(
+            vault,
+            "demo-proj",
+            "decisions",
+            f"demo-dec-{i:02d}",
+            PageFrontmatter(
+                type="project",
+                title=f"Demo Decision {i:02d}",
+                summary="Long summary " * 25,
+                project="demo-proj",
+                project_role="decision",
+                domain="agent-memory",
+            ),
+            "Body\n",
+        )
+    write_wiki_page(
+        vault,
+        "concept",
+        "paged-attention",
+        PageFrontmatter(type="concept", title="PagedAttention", domain="ai-infra", summary="KV block paging"),
+        "# PagedAttention\n",
+    )
+    write_wiki_page(
+        vault,
+        "paper",
+        "vllm-paper",
+        PageFrontmatter(type="paper", title="vLLM Serving", domain="ai-infra", summary="High throughput serving"),
+        "# vLLM\n",
+    )
+
+    store = WikiStore(vault)
+    store.rebuild()
+    catalog, valid_slugs = _build_stable_catalog(store, cfg)
+    assert "paged-attention" in catalog
+    assert "vllm-paper" in catalog
+    assert "demo-dec-00" not in catalog  # Projects don't bloat the stable catalog prefix!
+    assert "demo-dec-00" in valid_slugs  # But project slugs remain valid targets for typed relations!
+
+
+def test_compile_v2_domains_typed_relations_no_auto_synthesis_and_batch(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Compile v2 Test")
+    cfg = load_config(vault)
+
+    write_wiki_page(
+        vault,
+        "paper",
+        "megatron-lm",
+        PageFrontmatter(type="paper", title="Megatron-LM", domain="ai-infra", summary="Tensor parallelism"),
+        "# Megatron-LM\n",
+    )
+    WikiStore(vault).rebuild()
+
+    raw_a = vault / "raw" / "papers" / "yatt-framework.md"
+    raw_a.write_text("# YATT RL Training Framework\n\nColocation placement and rollout engine.\n", encoding="utf-8")
+    raw_b = vault / "raw" / "web" / "sglang-blog.md"
+    raw_b.write_text("# SGLang RadixAttention Blog\n\nKV cache prefix reuse in serving.\n", encoding="utf-8")
+
+    plan_a = CompilePlan(
+        primary_type="paper",
+        content_kind="paper",
+        domain="ai-infra",
+        topic="rl-training-framework",
+        primary_slug="yatt-framework",
+        primary_title="YATT RL Training Framework",
+        primary_summary="Production RLHF training engine.",
+        primary_tags=["ai-infra", "rlhf"],
+        primary_body="## 核心方法\n\nBuilds on [[megatron-lm|Megatron-LM]] with [[colocation-placement|Colocation]].",
+        relations=[
+            PageRelation(type="extends", target="megatron-lm", note="Uses 3D parallelism backend"),
+            PageRelation(type="compares", target="nonexistent-phantom-slug", note="Should be dropped"),
+        ],
+        concepts=[
+            ConceptUpdate(
+                slug="colocation-placement",
+                title="Colocation Placement",
+                summary="Sharing GPU pools between actor and rollout.",
+                key_points=["Eliminates idle bubbles"],
+            )
+        ],
+        synthesis_title="Should Be Skipped By Default",
+        synthesis_body="Ignored unless auto_synthesis=True",
+    )
+    plan_b = CompilePlan(
+        primary_type="source",
+        content_kind="engineering",
+        domain="ai-infra",
+        topic="llm-serving",
+        primary_slug="sglang-radix",
+        primary_title="SGLang RadixAttention",
+        primary_summary="Prefix-tree KV cache reuse.",
+        primary_tags=["serving", "kv-cache"],
+        primary_body="## 核心架构与关键机制\n\nRadix tree for KV cache reuse.",
+        relations=[PageRelation(type="compares", target="megatron-lm", note="Inference vs training focus")],
+        concepts=[],
+    )
+
+    mock = _RecordingMockLLM({"YATT RL Training": plan_a, "SGLang RadixAttention": plan_b})
+    # Default auto_create_concepts=False: brand-new concept stubs must NOT be minted during ingest
+    batch_outcomes = compile_raw_batch(vault, cfg, [raw_a, raw_b], llm_client=mock)
+    assert len(batch_outcomes) == 2
+    assert len(mock.captured_prompts) == 2
+
+    # Shared cache-friendly prefix must be byte-identical across batch calls!
+    prefix_a = mock.captured_prompts[0].split("## BM25 Related Existing Pages")[0]
+    prefix_b = mock.captured_prompts[1].split("## BM25 Related Existing Pages")[0]
+    assert prefix_a == prefix_b
+
+    res_a = batch_outcomes[0][1]
+    assert not isinstance(res_a, Exception)
+    assert res_a.synthesis_rel_path is None  # auto_synthesis=False prevented one-off synthesis spam
+    assert res_a.concept_rel_paths == []  # auto_create_concepts=False prevented unrequested stub creation
+    assert res_a.domain == "ai-infra"
+    assert not (vault / "wiki" / "concepts" / "colocation-placement.md").exists()
+
+    # Now pre-create an existing concept with `## 相关页面` and recompile with force=True:
+    # must enrich it cleanly BEFORE `## 相关页面` (never after!)
+    write_wiki_page(
+        vault,
+        "concept",
+        "colocation-placement",
+        PageFrontmatter(type="concept", title="Colocation Placement", domain="ai-infra", summary="GPU sharing"),
+        "# Colocation Placement\n\n## 库内文献与系统案例\n\n- Old case\n\n## 相关页面\n\n- [[megatron-lm]]\n",
+    )
+    res_a2 = compile_raw_file(vault, cfg, raw_a, force=True, llm_client=mock)
+    assert "wiki/concepts/colocation-placement.md" in res_a2.concept_rel_paths
+    c_body = (vault / "wiki" / "concepts" / "colocation-placement.md").read_text(encoding="utf-8")
+    assert c_body.index("### 来自 [[yatt-framework") < c_body.index("## 相关页面")
+
+    page_a = read_wiki_page(vault, vault / "wiki" / "papers" / "yatt-framework.md")
+    assert page_a.frontmatter.domain == "ai-infra"
+    assert page_a.frontmatter.topic == "rl-training-framework"
+    assert len(page_a.frontmatter.relations) == 1
+    assert page_a.frontmatter.relations[0].target == "megatron-lm"
+
+    concept_page = read_wiki_page(vault, vault / "wiki" / "concepts" / "colocation-placement.md")
+    assert concept_page.frontmatter.domain == "ai-infra"
+
+    store = WikiStore(vault)
+    typed_megatron = store.get_typed_links("megatron-lm")
+    incoming_types = {(r["type"], r["slug"]) for r in typed_megatron["incoming"]}
+    assert ("extends", "yatt-framework") in incoming_types
+    assert ("compares", "sglang-radix") in incoming_types
+
+    # Editorial site embeds domains + typed relations cleanly
+    index_html, page_cnt, _ = build_editorial_site(vault)
+    assert page_cnt == 4
+    data_js = (index_html.parent / "wiki-data.js").read_text(encoding="utf-8")
+    assert '"domains"' in data_js
+    assert '"relations_in"' in data_js
+
+
+def test_deterministic_domain_inference_and_backfill(tmp_path: Path) -> None:
+    assert infer_domain(title="vLLM PagedAttention Serving", tags=["kv-cache"]) == "ai-infra"
+    assert infer_domain(title="GRPO Agentic RL Post-Training", tags=["rlhf", "reward-model"]) == "agentic-rl"
+    assert infer_domain(title="EverMemOS Long-Term Memory", tags=["longmemeval"]) == "agent-memory"
+    assert infer_domain(title="Random Notes", tags=[]) == "general"
+
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Backfill Test")
+    cfg = load_config(vault)
+    write_wiki_page(
+        vault,
+        "paper",
+        "grpo-paper",
+        PageFrontmatter(type="paper", title="GRPO Reasoning RL", tags=["rlhf", "grpo"]),
+        "# GRPO\n",
+    )
+    counts = backfill_vault_domains(vault, cfg)
+    assert counts["_updated"] == 1
+    assert counts["agentic-rl"] == 1
+    updated = read_wiki_page(vault, vault / "wiki" / "papers" / "grpo-paper.md")
+    assert updated.frontmatter.domain == "agentic-rl"
+
+
+class _MockConceptAuthorLLM(BaseLLMClient):
+    model_name = "mock-concept-author"
+
+    def generate_text(self, system_prompt: str, user_prompt: str) -> tuple[str, LLMUsage]:
+        return "", LLMUsage()
+
+    def generate_json(self, system_prompt: str, user_prompt: str, schema: type[T]) -> tuple[T, LLMUsage]:
+        plan = ConceptEncyclopediaPlan(
+            slug="paged-attention",
+            title="PagedAttention（分页注意力）",
+            summary="借鉴操作系统虚拟内存分页思想，将 KV Cache 拆分为非连续固定块以消除显存碎片。",
+            domain="ai-infra",
+            topic="llm-serving",
+            tags=["kv-cache", "serving"],
+            relations=[PageRelation(type="applied_in", target="vllm-paper", note="Core KV allocator")],
+            body=(
+                "## 一句话本质\n\n将 KV Cache 按固定块分页管理。\n\n"
+                "## 为什么需要它（核心痛点）\n\n连续预分配导致内部/外部显存碎片严重。\n\n"
+                "## 核心原理与工作机制\n\n逻辑块到物理块经 Block Table 映射。\n\n"
+                "## 关键权衡与适用边界\n\n显存利用率大幅提升，代价是少量间接寻址开销。\n\n"
+                "## 易混概念辨析\n\n与 FlashAttention 正交：后者优化计算 IO，前者优化显存管理。\n\n"
+                "## 库内文献与系统案例\n\n- [[vllm-paper|vLLM Serving]] 首次在生产推理中落地。\n\n"
+                "## 相关页面\n\n- [[vllm-paper|vLLM Serving]]\n"
+            ),
+        )
+        return plan, LLMUsage(prompt_tokens=800, completion_tokens=400, total_tokens=1200)  # type: ignore[return-value]
+
+
+def test_concept_encyclopedia_author_candidates_and_clean_merge_archive(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Concept Author Test")
+    cfg = load_config(vault)
+
+    write_wiki_page(
+        vault,
+        "paper",
+        "vllm-paper",
+        PageFrontmatter(type="paper", title="vLLM Serving", domain="ai-infra", tags=["kv-cache", "serving"]),
+        "# vLLM\n\nUses [[paged-attention|PagedAttention]] and [[noisy-stub|Noisy Stub]] and [[old-alias|Old Alias]].\n",
+    )
+    write_wiki_page(
+        vault,
+        "paper",
+        "sglang-paper",
+        PageFrontmatter(type="paper", title="SGLang", domain="ai-infra", tags=["kv-cache"]),
+        "# SGLang\n\nAlso relies on [[paged-attention|PagedAttention]].\n",
+    )
+    write_wiki_page(
+        vault,
+        "concept",
+        "noisy-stub",
+        PageFrontmatter(type="concept", title="Noisy Stub", domain="ai-infra", sources=["raw/papers/a.md"]),
+        "# Noisy Stub\n\nLow-value single-paper stub.\n",
+    )
+    write_wiki_page(
+        vault,
+        "concept",
+        "old-alias",
+        PageFrontmatter(type="concept", title="Old Alias", domain="ai-infra", sources=["raw/papers/b.md"], tags=["legacy"]),
+        "# Old Alias\n\nDuplicate concept.\n",
+    )
+    WikiStore(vault).rebuild()
+
+    # 1. Zero-token candidate discovery should surface both broken link `paged-attention` and tag `kv-cache`
+    cands = suggest_concept_candidates(vault, min_mentions=2)
+    cand_slugs = [c.suggested_slug for c in cands]
+    assert "paged-attention" in cand_slugs
+    assert "kv-cache" in cand_slugs
+
+    # 2. Author standalone encyclopedia entry
+    res = author_concept_page(vault, cfg, "PagedAttention", domain="ai-infra", llm_client=_MockConceptAuthorLLM())
+    assert res.slug == "paged-attention"
+    assert not res.rewritten
+    assert "vllm-paper" in res.grounded_pages
+    created = read_wiki_page(vault, vault / res.rel_path)
+    assert created.frontmatter.status == "active"
+    assert "## 一句话本质" in created.body
+    assert "## 易混概念辨析" in created.body
+
+    # 3. Merge duplicate `old-alias` into `paged-attention`
+    merge_res = archive_or_merge_concept(vault, "old-alias", merge_into="paged-attention")
+    assert not (vault / "wiki" / "concepts" / "old-alias.md").exists()
+    assert merge_res.merged_into == "paged-attention"
+    vllm_after_merge = read_wiki_page(vault, vault / "wiki" / "papers" / "vllm-paper.md")
+    assert "[[paged-attention|Old Alias]]" in vllm_after_merge.body
+    merged_target = read_wiki_page(vault, vault / "wiki" / "concepts" / "paged-attention.md")
+    assert "raw/papers/b.md" in merged_target.frontmatter.sources
+
+    # 4. Archive noisy stub (demotes links to plain text -> zero broken wikilinks!)
+    arch_res = archive_or_merge_concept(vault, "noisy-stub")
+    assert not (vault / "wiki" / "concepts" / "noisy-stub.md").exists()
+    assert arch_res.merged_into is None
+    vllm_after_arch = read_wiki_page(vault, vault / "wiki" / "papers" / "vllm-paper.md")
+    assert "[[noisy-stub" not in vllm_after_arch.body
+    assert "Noisy Stub" in vllm_after_arch.body
+
+    # Deterministic lint must report 0 broken-link errors!
+    lint = run_deterministic_lint(vault)
+    broken_errs = [i for i in lint.issues if i.code == "BROKEN_WIKILINK"]
+    assert broken_errs == []

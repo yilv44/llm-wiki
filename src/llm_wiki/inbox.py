@@ -9,6 +9,7 @@ import re
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -19,7 +20,7 @@ import httpx
 import trafilatura
 from pydantic import BaseModel, Field
 
-from llm_wiki.compiler import CompileResult, compile_raw_file, normalize_input_to_raw
+from llm_wiki.compiler import CompileResult, compile_raw_batch, compile_raw_file, normalize_input_to_raw
 from llm_wiki.config import WikiConfig
 from llm_wiki.importers.pdf import extract_pdf
 from llm_wiki.importers.web import FetchedWebPage, fetch_web_url, save_web_to_raw
@@ -653,22 +654,42 @@ def promote_radar_items(
     force: bool = False,
     llm_client: BaseLLMClient | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    item_stage_cb: Callable[[str, str, str], None] | None = None,
 ) -> list[PromoteOutcome]:
-    """Fetch first-hand sources and compile selected Radar/Inbox items into formal wiki/ pages."""
+    """Fetch first-hand sources concurrently and batch-compile selected Radar/Inbox items."""
     vault = vault_path.expanduser().resolve()
     store = RadarStore(vault)
-    outcomes: list[PromoteOutcome] = []
     unique_ids = list(dict.fromkeys(i.strip() for i in item_ids if i.strip()))
     total = len(unique_ids)
+    if total == 0:
+        return []
 
-    for idx, iid in enumerate(unique_ids, start=1):
+    found_entries: list[tuple[int, str, str, RadarItem]] = []
+    outcomes_by_idx: dict[int, PromoteOutcome] = {}
+    for idx, iid in enumerate(unique_ids):
         found = store.find_item(iid)
         if not found:
-            outcomes.append(PromoteOutcome(item_id=iid, title=iid, ok=False, error="Item ID not found"))
+            outcomes_by_idx[idx] = PromoteOutcome(item_id=iid, title=iid, ok=False, error="Item ID not found")
+            if item_stage_cb:
+                item_stage_cb(iid, "error", "未找到该条目")
             continue
         digest_date, item = found
-        if progress_cb:
-            progress_cb(idx, total, f"Fetching & compiling: {item.title[:60]}")
+        found_entries.append((idx, iid, digest_date, item))
+
+    if not found_entries:
+        return [outcomes_by_idx[i] for i in range(total)]
+
+    # Fast single-item path with rich 4-stage progress callbacks
+    if len(found_entries) == 1:
+        idx, iid, digest_date, item = found_entries[0]
+
+        def _emit_single(stage: str, msg: str) -> None:
+            if item_stage_cb:
+                item_stage_cb(item.id, stage, msg)
+            if progress_cb:
+                progress_cb(0 if stage != "done" else 1, total, msg)
+
+        _emit_single("fetching", f"正在抓取一手全文：{item.title[:54]}")
         try:
             raw_file = _stage_item_for_compile(vault, item)
             res: CompileResult = compile_raw_file(
@@ -677,35 +698,118 @@ def promote_radar_items(
                 raw_file,
                 force=force,
                 llm_client=llm_client,
+                stage_cb=_emit_single,
             )
             item.status = "ingested"
             item.ingested_page = res.primary_rel_path
             item.ingested_slug = Path(res.primary_rel_path).stem if res.primary_rel_path else ""
             item.error_msg = ""
             store.update_item(digest_date, item)
-            outcomes.append(
-                PromoteOutcome(
-                    item_id=item.id,
-                    title=item.title,
-                    ok=True,
-                    ingested_page=item.ingested_page,
-                    ingested_slug=item.ingested_slug,
-                    skipped=res.skipped,
-                )
+            outcomes_by_idx[idx] = PromoteOutcome(
+                item_id=item.id,
+                title=item.title,
+                ok=True,
+                ingested_page=item.ingested_page,
+                ingested_slug=item.ingested_slug,
+                skipped=res.skipped,
             )
         except Exception as exc:
             item.status = "error"
             item.error_msg = str(exc)[:300]
             store.update_item(digest_date, item)
-            outcomes.append(
-                PromoteOutcome(
-                    item_id=item.id,
-                    title=item.title,
+            if item_stage_cb:
+                item_stage_cb(item.id, "error", str(exc)[:160])
+            outcomes_by_idx[idx] = PromoteOutcome(item_id=item.id, title=item.title, ok=False, error=str(exc))
+        return [outcomes_by_idx[i] for i in range(total)]
+
+    # Multi-item path: 1) concurrent source staging -> 2) cache-friendly concurrent batch compile
+    workers = max(1, min(wiki_cfg.compile.batch_workers, len(found_entries)))
+    staged: list[tuple[int, str, RadarItem, Path]] = []
+    if progress_cb:
+        progress_cb(0, total, f"并发抓取 {len(found_entries)} 条一手正文…")
+
+    def _stage_one(entry: tuple[int, str, str, RadarItem]) -> tuple[int, str, RadarItem, Path]:
+        i_orig, _iid, d_date, it = entry
+        if item_stage_cb:
+            item_stage_cb(it.id, "fetching", "正在抓取一手全文…")
+        rf = _stage_item_for_compile(vault, it)
+        return i_orig, d_date, it, rf
+
+    staged_cnt = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        fut_map = {pool.submit(_stage_one, e): e for e in found_entries}
+        for fut in as_completed(fut_map):
+            i_orig, _iid, d_date, it = fut_map[fut]
+            staged_cnt += 1
+            try:
+                staged.append(fut.result())
+                if item_stage_cb:
+                    item_stage_cb(it.id, "preparing", "正文已就绪，等待批量编译…")
+                if progress_cb:
+                    progress_cb(staged_cnt, total, f"已抓取 ({staged_cnt}/{len(found_entries)}): {it.title[:48]}")
+            except Exception as exc:
+                it.status = "error"
+                it.error_msg = str(exc)[:300]
+                store.update_item(d_date, it)
+                if item_stage_cb:
+                    item_stage_cb(it.id, "error", str(exc)[:160])
+                outcomes_by_idx[i_orig] = PromoteOutcome(item_id=it.id, title=it.title, ok=False, error=str(exc))
+
+    staged.sort(key=lambda x: x[0])
+    if staged:
+        raw_files = [x[3] for x in staged]
+        rf_to_item_id = {x[3].resolve(): x[2].id for x in staged}
+
+        def _on_batch_item_stage(rf: Path, stage: str, msg: str) -> None:
+            if not item_stage_cb:
+                return
+            mapped_id = rf_to_item_id.get(rf.resolve())
+            if mapped_id:
+                item_stage_cb(mapped_id, stage, msg)
+
+        batch_res = compile_raw_batch(
+            vault,
+            wiki_cfg,
+            raw_files,
+            force=force,
+            llm_client=llm_client,
+            progress_cb=(
+                (lambda cur, tot, msg: progress_cb(cur, total, f"批量编译 ({cur}/{tot}): {msg}"))
+                if progress_cb
+                else None
+            ),
+            item_stage_cb=_on_batch_item_stage if item_stage_cb else None,
+        )
+        for (i_orig, d_date, it, _rf), (_out_rf, outcome_or_exc) in zip(staged, batch_res):
+            if isinstance(outcome_or_exc, Exception):
+                it.status = "error"
+                it.error_msg = str(outcome_or_exc)[:300]
+                store.update_item(d_date, it)
+                if item_stage_cb:
+                    item_stage_cb(it.id, "error", str(outcome_or_exc)[:160])
+                outcomes_by_idx[i_orig] = PromoteOutcome(
+                    item_id=it.id,
+                    title=it.title,
                     ok=False,
-                    error=str(exc),
+                    error=str(outcome_or_exc),
                 )
-            )
-    return outcomes
+            else:
+                res_obj: CompileResult = outcome_or_exc
+                it.status = "ingested"
+                it.ingested_page = res_obj.primary_rel_path
+                it.ingested_slug = Path(res_obj.primary_rel_path).stem if res_obj.primary_rel_path else ""
+                it.error_msg = ""
+                store.update_item(d_date, it)
+                outcomes_by_idx[i_orig] = PromoteOutcome(
+                    item_id=it.id,
+                    title=it.title,
+                    ok=True,
+                    ingested_page=it.ingested_page,
+                    ingested_slug=it.ingested_slug,
+                    skipped=res_obj.skipped,
+                )
+
+    return [outcomes_by_idx[i] for i in range(total)]
 
 
 def _load_hash_set(path: Path) -> dict[str, str]:

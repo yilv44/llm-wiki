@@ -14,7 +14,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from llm_wiki import __version__
-from llm_wiki.compiler import compile_raw_file, normalize_input_to_raw
+from llm_wiki.compiler import backfill_vault_domains, compile_raw_file, normalize_input_to_raw
+from llm_wiki.concepts import (
+    archive_or_merge_concept,
+    author_concept_page,
+    suggest_concept_candidates,
+)
 from llm_wiki.config import (
     DEFAULT_VAULT_PATH,
     DEFAULT_ZOTERO_DIR,
@@ -93,6 +98,10 @@ inbox_app = typer.Typer(help="Capture ad-hoc URLs, WeChat articles, screenshot n
 app.add_typer(inbox_app, name="inbox")
 wechat_app = typer.Typer(help="Connect official WeChat ClawBot (iLink) to forward articles and screenshots directly into llm-wiki.")
 app.add_typer(wechat_app, name="wechat")
+domains_app = typer.Typer(help="Inspect configured knowledge domains and backfill domain tags (0 LLM tokens).")
+app.add_typer(domains_app, name="domains")
+concept_app = typer.Typer(help="Author standalone Concept Encyclopedia entries, discover candidates, and merge/archive noisy concepts.")
+app.add_typer(concept_app, name="concept")
 
 
 VaultOpt = Annotated[
@@ -1500,6 +1509,134 @@ def wechat_listen(
         )
     except KeyboardInterrupt:
         console.print("\n[yellow]Stopped WeChat listener.[/yellow]")
+
+
+@domains_app.command("list")
+def domains_list(vault: VaultOpt = None) -> None:
+    """Show configured domains and page counts across the vault."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    pages = list_wiki_pages(vp)
+    counts: dict[str, int] = {}
+    for p in pages:
+        dom = p.frontmatter.domain or "general"
+        counts[dom] = counts.get(dom, 0) + 1
+
+    table = Table(title="Configured Knowledge Domains")
+    table.add_column("Domain ID", style="bold cyan")
+    table.add_column("Label")
+    table.add_column("Pages", justify="right")
+    table.add_column("Description", style="dim")
+    for d in cfg.vault.domains:
+        table.add_row(d.id, d.label, str(counts.get(d.id, 0)), d.description)
+    console.print(table)
+
+
+@domains_app.command("backfill")
+def domains_backfill(
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="Re-classify pages that already have a non-general domain.")] = False,
+    rebuild_site: Annotated[bool, typer.Option("--site/--no-site", help="Rebuild Editorial Studio site after backfill.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Deterministically assign domain tags to existing wiki pages (0 LLM tokens)."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    counts = backfill_vault_domains(vp, cfg, overwrite=overwrite)
+    updated = counts.pop("_updated", 0)
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    console.print(f"[green]Domain backfill complete[/green] (updated {updated} files, 0 LLM tokens): {summary}")
+    if rebuild_site:
+        build_editorial_site(vp)
+        console.print("[dim]Rebuilt Editorial Studio site.[/dim]")
+
+
+@concept_app.command("create")
+def concept_create(
+    topic: Annotated[str, typer.Argument(help="Concept name to author (e.g. 'Colocation 放置策略' or 'PagedAttention').")],
+    slug: Annotated[Optional[str], typer.Option("--slug", "-s", help="Explicit filename slug (optional).")] = None,
+    domain: Annotated[Optional[str], typer.Option("--domain", "-d", help="Target domain ID (ai-infra / agentic-rl / agent-memory / general).")] = None,
+    notes: Annotated[str, typer.Option("--notes", "-n", help="Optional focus questions or angle.")] = "",
+    rebuild_site: Annotated[bool, typer.Option("--site/--no-site", help="Rebuild Editorial Studio site after writing.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Author a standalone 7-section Concept Encyclopedia entry grounded in your vault."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    res = author_concept_page(vp, cfg, topic, slug=slug, domain=domain, notes=notes)
+    action = "Rewrote" if res.rewritten else "Created"
+    console.print(
+        Panel.fit(
+            f"[green]{action} concept encyclopedia page[/green]: `{res.rel_path}`\n"
+            f"Title: {escape(res.title)} | Domain: `{res.domain}`\n"
+            f"Grounded in {len(res.grounded_pages)} vault pages | Tokens: {res.usage.total_tokens:,}",
+            title="wiki concept create",
+        )
+    )
+    if rebuild_site:
+        build_editorial_site(vp)
+
+
+@concept_app.command("rewrite")
+def concept_rewrite(
+    slug: Annotated[str, typer.Argument(help="Existing concept slug (without .md) to rewrite with the encyclopedia template.")],
+    domain: Annotated[Optional[str], typer.Option("--domain", "-d", help="Optional updated domain ID.")] = None,
+    notes: Annotated[str, typer.Option("--notes", "-n", help="Optional extra guidance.")] = "",
+    rebuild_site: Annotated[bool, typer.Option("--site/--no-site", help="Rebuild Editorial Studio site after rewriting.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Upgrade an existing concept stub into a deep, standalone Concept Encyclopedia entry."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    res = author_concept_page(vp, cfg, slug, slug=slug, domain=domain, notes=notes)
+    console.print(
+        f"[green]Rewrote[/green] `{res.rel_path}` ({escape(res.title)}, domain=`{res.domain}`, "
+        f"{len(res.grounded_pages)} vault refs, {res.usage.total_tokens:,} tokens)"
+    )
+    if rebuild_site:
+        build_editorial_site(vp)
+
+
+@concept_app.command("candidates")
+def concept_candidates(
+    min_mentions: Annotated[int, typer.Option("--min", "-m", help="Minimum distinct source pages mentioning the term.")] = 2,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Max candidates to show.")] = 15,
+    vault: VaultOpt = None,
+) -> None:
+    """List recurring tags / missing wikilinks worth promoting to dedicated Concept Encyclopedia pages (0 LLM tokens)."""
+    vp = _ensure_vault_exists(vault)
+    cands = suggest_concept_candidates(vp, min_mentions=min_mentions, limit=limit)
+    if not cands:
+        console.print("[dim]No recurring unbuilt concept candidates found.[/dim]")
+        return
+    table = Table(title=f"Concept Candidates (min mentions >= {min_mentions})")
+    table.add_column("Term", style="bold cyan")
+    table.add_column("Suggested Slug")
+    table.add_column("Kind")
+    table.add_column("Pages", justify="right")
+    table.add_column("Sample Pages", style="dim")
+    for c in cands:
+        table.add_row(c.term, c.suggested_slug, c.kind, str(c.mention_count), ", ".join(c.sample_pages[:3]))
+    console.print(table)
+
+
+@concept_app.command("archive")
+def concept_archive(
+    slug: Annotated[str, typer.Argument(help="Concept slug (without .md) to remove or merge.")],
+    merge_into: Annotated[Optional[str], typer.Option("--merge-into", "-m", help="Target concept slug to absorb links & sources.")] = None,
+    rebuild_site: Annotated[bool, typer.Option("--site/--no-site", help="Rebuild Editorial Studio site after cleanup.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Cleanly remove or merge a noisy concept page while keeping zero broken wikilinks."""
+    vp = _ensure_vault_exists(vault)
+    res = archive_or_merge_concept(vp, slug, merge_into=merge_into)
+    msg = (
+        f"Merged `{res.removed_slug}` -> `{res.merged_into}`"
+        if res.merged_into
+        else f"Archived `{res.removed_slug}` (demoted links to plain text)"
+    )
+    console.print(f"[green]{msg}[/green] | Updated {len(res.rewritten_files)} referencing pages.")
+    if rebuild_site:
+        build_editorial_site(vp)
 
 
 if __name__ == "__main__":

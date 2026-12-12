@@ -33,9 +33,41 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
 }
 
 
+class DomainDef(BaseModel):
+    id: str
+    label: str
+    description: str = ""
+
+
+def default_domains() -> list[DomainDef]:
+    return [
+        DomainDef(
+            id="ai-infra",
+            label="AI Infra",
+            description="训练/推理框架、分布式并行、算子与显存优化、Serving 及系统工程",
+        ),
+        DomainDef(
+            id="agentic-rl",
+            label="Agentic RL",
+            description="RLHF、GRPO/PPO、Agent 后训练、奖励模型与推理强化学习",
+        ),
+        DomainDef(
+            id="agent-memory",
+            label="Agent Memory",
+            description="长期记忆架构、上下文工程、RAG、记忆图谱与检索评测",
+        ),
+        DomainDef(
+            id="general",
+            label="其他 General",
+            description="跨领域通用技术文章、工具与综合笔记",
+        ),
+    ]
+
+
 class VaultSettings(BaseModel):
     name: str = "My Personal LLM Wiki"
     language: str = "zh-CN"
+    domains: list[DomainDef] = Field(default_factory=default_domains)
 
 
 class LLMSettings(BaseModel):
@@ -64,8 +96,12 @@ class ZoteroSettings(BaseModel):
 
 
 class CompileSettings(BaseModel):
-    max_concepts_per_source: int = Field(default=4, ge=1, le=10)
-    max_raw_chars: int = Field(default=60000, ge=4000, le=300000)
+    max_concepts_per_source: int = Field(default=3, ge=0, le=10)
+    max_raw_chars: int = Field(default=55000, ge=4000, le=300000)
+    strip_references: bool = True
+    auto_create_concepts: bool = False
+    auto_synthesis: bool = False
+    batch_workers: int = Field(default=3, ge=1, le=6)
 
 
 class QuerySettings(BaseModel):

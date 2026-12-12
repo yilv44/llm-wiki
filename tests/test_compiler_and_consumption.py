@@ -43,6 +43,7 @@ def test_two_stage_incremental_compile_query_pack_and_mcp(tmp_path: Path) -> Non
     vault = tmp_path / "vault"
     init_vault(vault, provider="deepseek")
     cfg = load_config(vault)
+    cfg.compile.auto_create_concepts = True
 
     # Create two raw paper files with Zotero highlights
     raw1 = vault / "raw" / "papers" / "2026-paper-a.md"

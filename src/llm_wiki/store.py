@@ -180,6 +180,8 @@ class PageMeta:
     summary: str
     tags: list[str] = field(default_factory=list)
     updated: str = ""
+    domain: str = "general"
+    topic: str = ""
 
 
 def compute_wiki_fingerprint(vault_path: Path) -> str:
@@ -246,6 +248,8 @@ class WikiStore:
                     page_type TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'draft',
                     project_role TEXT NOT NULL DEFAULT '',
+                    domain TEXT NOT NULL DEFAULT 'general',
+                    topic TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL,
                     summary TEXT NOT NULL,
                     tags TEXT NOT NULL,
@@ -266,7 +270,9 @@ class WikiStore:
                 CREATE TABLE IF NOT EXISTS links (
                     source_slug TEXT NOT NULL,
                     target_raw TEXT NOT NULL,
-                    target_slug TEXT NOT NULL
+                    target_slug TEXT NOT NULL,
+                    rel_type TEXT NOT NULL DEFAULT 'mentions',
+                    note TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS meta (
@@ -278,12 +284,22 @@ class WikiStore:
                 CREATE INDEX IF NOT EXISTS idx_links_target ON links(target_slug);
                 """
             )
-            # Seamless schema migration for vaults created before v0.3
+            # Seamless schema migrations for older vaults
             cols = {r[1] for r in conn.execute("PRAGMA table_info(pages)").fetchall()}
             if "status" not in cols:
                 conn.execute("ALTER TABLE pages ADD COLUMN status TEXT NOT NULL DEFAULT 'draft'")
             if "project_role" not in cols:
                 conn.execute("ALTER TABLE pages ADD COLUMN project_role TEXT NOT NULL DEFAULT ''")
+            if "domain" not in cols:
+                conn.execute("ALTER TABLE pages ADD COLUMN domain TEXT NOT NULL DEFAULT 'general'")
+            if "topic" not in cols:
+                conn.execute("ALTER TABLE pages ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+
+            link_cols = {r[1] for r in conn.execute("PRAGMA table_info(links)").fetchall()}
+            if "rel_type" not in link_cols:
+                conn.execute("ALTER TABLE links ADD COLUMN rel_type TEXT NOT NULL DEFAULT 'mentions'")
+            if "note" not in link_cols:
+                conn.execute("ALTER TABLE links ADD COLUMN note TEXT NOT NULL DEFAULT ''")
 
     def page_count(self) -> int:
         with self._connect() as conn:
@@ -306,7 +322,8 @@ class WikiStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT slug, rel_path, page_type, status, project_role, title, summary, tags, updated
+                SELECT slug, rel_path, page_type, status, project_role, domain, topic,
+                       title, summary, tags, updated
                 FROM pages
                 ORDER BY page_type, slug
                 """
@@ -322,6 +339,8 @@ class WikiStore:
                 summary=r["summary"],
                 tags=json.loads(r["tags"]),
                 updated=r["updated"],
+                domain=r["domain"] or "general",
+                topic=r["topic"] or "",
             )
             for r in rows
         ]
@@ -347,8 +366,8 @@ class WikiStore:
                 conn.execute(
                     """
                     INSERT INTO pages
-                    (slug, rel_path, page_type, status, project_role, title, summary, tags, sources, updated, char_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (slug, rel_path, page_type, status, project_role, domain, topic, title, summary, tags, sources, updated, char_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         page.slug,
@@ -356,6 +375,8 @@ class WikiStore:
                         page.frontmatter.type,
                         page.frontmatter.status,
                         page.frontmatter.project_role or "",
+                        page.frontmatter.domain or "general",
+                        page.frontmatter.topic or "",
                         page.frontmatter.title,
                         page.frontmatter.summary,
                         tags_json,
@@ -377,16 +398,38 @@ class WikiStore:
                         normalize_for_fts(page.body),
                     ),
                 )
-                for raw_target in page.wikilinks:
-                    base_target = raw_target.split("/")[-1]
-                    resolved = (
-                        lookup.get(raw_target.lower())
-                        or lookup.get(base_target.lower())
-                        or lookup.get(slugify(base_target).lower())
-                        or slugify(base_target)
+
+                def _resolve_target(raw_t: str) -> str:
+                    base_t = raw_t.split("/")[-1]
+                    return (
+                        lookup.get(raw_t.lower())
+                        or lookup.get(base_t.lower())
+                        or lookup.get(slugify(base_t).lower())
+                        or slugify(base_t)
                     )
+
+                typed_targets: set[tuple[str, str]] = set()
+                for rel in page.frontmatter.relations:
+                    res_t = _resolve_target(rel.target)
+                    if res_t and res_t != page.slug:
+                        typed_targets.add((rel.type, res_t))
+                        conn.execute(
+                            "INSERT INTO links (source_slug, target_raw, target_slug, rel_type, note) VALUES (?, ?, ?, ?, ?)",
+                            (page.slug, rel.target, res_t, rel.type, rel.note or ""),
+                        )
+                for sup_t in page.frontmatter.supersedes:
+                    res_t = _resolve_target(sup_t)
+                    if res_t and res_t != page.slug and ("supersedes", res_t) not in typed_targets:
+                        typed_targets.add(("supersedes", res_t))
+                        conn.execute(
+                            "INSERT INTO links (source_slug, target_raw, target_slug, rel_type, note) VALUES (?, ?, ?, ?, ?)",
+                            (page.slug, sup_t, res_t, "supersedes", ""),
+                        )
+
+                for raw_target in page.wikilinks:
+                    resolved = _resolve_target(raw_target)
                     conn.execute(
-                        "INSERT INTO links (source_slug, target_raw, target_slug) VALUES (?, ?, ?)",
+                        "INSERT INTO links (source_slug, target_raw, target_slug, rel_type, note) VALUES (?, ?, ?, 'mentions', '')",
                         (page.slug, raw_target, resolved),
                     )
             conn.execute(
@@ -416,6 +459,34 @@ class WikiStore:
                 (slug, slug),
             ).fetchall()
         return [r["target_slug"] for r in rows]
+
+    def get_typed_links(self, slug: str) -> dict[str, list[dict[str, str]]]:
+        """Return explicit typed relations (outgoing and incoming) excluding generic mentions."""
+        with self._connect() as conn:
+            out_rows = conn.execute(
+                """
+                SELECT DISTINCT l.rel_type, l.target_slug AS slug, l.note
+                FROM links l
+                JOIN pages p ON p.slug = l.target_slug
+                WHERE l.source_slug = ? AND l.target_slug != ? AND l.rel_type != 'mentions'
+                ORDER BY l.rel_type, l.target_slug
+                """,
+                (slug, slug),
+            ).fetchall()
+            in_rows = conn.execute(
+                """
+                SELECT DISTINCT l.rel_type, l.source_slug AS slug, l.note
+                FROM links l
+                JOIN pages p ON p.slug = l.source_slug
+                WHERE l.target_slug = ? AND l.source_slug != ? AND l.rel_type != 'mentions'
+                ORDER BY l.rel_type, l.source_slug
+                """,
+                (slug, slug),
+            ).fetchall()
+        return {
+            "outgoing": [{"type": r["rel_type"], "slug": r["slug"], "note": r["note"]} for r in out_rows],
+            "incoming": [{"type": r["rel_type"], "slug": r["slug"], "note": r["note"]} for r in in_rows],
+        }
 
     def get_neighbors(self, slug: str) -> list[str]:
         seen: set[str] = set()
