@@ -25,6 +25,11 @@ _STOPWORDS_EN = {
     "to", "vs", "was", "were", "what", "when", "where", "which", "who", "why", "with",
 }
 _STOPCHARS_ZH = set("的了是在和与对为什么怎么吗呢这那一个中上下有把被从到用以或等哪谁几很都也就要会能可把让给")
+_STOPWORDS_ZH = {
+    "今天", "今日", "昨天", "昨日", "最近", "本周", "这周", "近期",
+    "内容", "哪些", "什么", "请问", "帮我", "一下", "怎么", "如何",
+    "有无", "多少", "一共", "全部", "所有", "收录", "情况",
+}
 
 _HISTORICAL_HINTS = (
     "历史", "演进", "演变", "为什么放弃", "放弃", "废弃", "旧方案", "旧版", "曾经",
@@ -99,14 +104,18 @@ def build_fts_query(raw_query: str) -> str:
             if len(sub) == 1:
                 single_zh_fallback.append(sub)
                 continue
+            if sub in _STOPWORDS_ZH:
+                continue
             # Short exact phrase (2-5 chars) matches adjacent tokens in normalized FTS5
             if 2 <= len(sub) <= 5:
                 phrase = " ".join(sub)
                 _add(f'"{phrase}"')
             # Adjacent bigrams handle longer Chinese compound words cleanly
             for i in range(len(sub) - 1):
-                bg = f"{sub[i]} {sub[i + 1]}"
-                _add(f'"{bg}"')
+                pair = sub[i : i + 2]
+                if pair in _STOPWORDS_ZH:
+                    continue
+                _add(f'"{pair[0]} {pair[1]}"')
 
     # Only fall back to single Chinese chars if no stronger terms were extracted
     if not clauses and single_zh_fallback:
@@ -179,6 +188,7 @@ class PageMeta:
     title: str
     summary: str
     tags: list[str] = field(default_factory=list)
+    created: str = ""
     updated: str = ""
     domain: str = "general"
     topic: str = ""
@@ -254,6 +264,7 @@ class WikiStore:
                     summary TEXT NOT NULL,
                     tags TEXT NOT NULL,
                     sources TEXT NOT NULL,
+                    created TEXT NOT NULL DEFAULT '',
                     updated TEXT NOT NULL,
                     char_count INTEGER NOT NULL
                 );
@@ -294,6 +305,10 @@ class WikiStore:
                 conn.execute("ALTER TABLE pages ADD COLUMN domain TEXT NOT NULL DEFAULT 'general'")
             if "topic" not in cols:
                 conn.execute("ALTER TABLE pages ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+            if "created" not in cols:
+                conn.execute("ALTER TABLE pages ADD COLUMN created TEXT NOT NULL DEFAULT ''")
+                # Force next ensure_fresh() to populate `created` from Markdown frontmatter
+                conn.execute("DELETE FROM meta WHERE key = 'vault_fingerprint'")
 
             link_cols = {r[1] for r in conn.execute("PRAGMA table_info(links)").fetchall()}
             if "rel_type" not in link_cols:
@@ -323,7 +338,7 @@ class WikiStore:
             rows = conn.execute(
                 """
                 SELECT slug, rel_path, page_type, status, project_role, domain, topic,
-                       title, summary, tags, updated
+                       title, summary, tags, created, updated
                 FROM pages
                 ORDER BY page_type, slug
                 """
@@ -338,7 +353,69 @@ class WikiStore:
                 title=r["title"],
                 summary=r["summary"],
                 tags=json.loads(r["tags"]),
-                updated=r["updated"],
+                created=r["created"] or r["updated"] or "",
+                updated=r["updated"] or "",
+                domain=r["domain"] or "general",
+                topic=r["topic"] or "",
+            )
+            for r in rows
+        ]
+
+    def list_pages_filtered(
+        self,
+        *,
+        domain: str | None = None,
+        page_type: str | None = None,
+        status: str | None = None,
+        created_after: str | None = None,
+        updated_after: str | None = None,
+        sort_by: str = "updated",
+        limit: int = 25,
+    ) -> list[PageMeta]:
+        """Structured metadata query over SQLite pages table (<1ms)."""
+        sql = """
+            SELECT slug, rel_path, page_type, status, project_role, domain, topic,
+                   title, summary, tags, created, updated
+            FROM pages
+            WHERE 1=1
+        """
+        params: list[Any] = []
+        if domain and domain.strip() and domain.strip().lower() != "all":
+            sql += " AND lower(domain) = ?"
+            params.append(domain.strip().lower())
+        if page_type and page_type.strip() and page_type.strip().lower() != "all":
+            sql += " AND lower(page_type) = ?"
+            params.append(page_type.strip().lower())
+        if status and status.strip() and status.strip().lower() != "all":
+            sql += " AND lower(status) = ?"
+            params.append(status.strip().lower())
+        if created_after and created_after.strip():
+            sql += " AND created >= ?"
+            params.append(created_after.strip()[:10])
+        if updated_after and updated_after.strip():
+            sql += " AND updated >= ?"
+            params.append(updated_after.strip()[:10])
+
+        order_col = "created DESC, updated DESC" if sort_by == "created" else (
+            "title ASC" if sort_by == "title" else "updated DESC, created DESC"
+        )
+        sql += f" ORDER BY {order_col} LIMIT ?"
+        params.append(max(1, min(int(limit), 100)))
+
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            PageMeta(
+                slug=r["slug"],
+                rel_path=r["rel_path"],
+                page_type=r["page_type"],
+                status=r["status"],
+                project_role=r["project_role"],
+                title=r["title"],
+                summary=r["summary"],
+                tags=json.loads(r["tags"]),
+                created=r["created"] or r["updated"] or "",
+                updated=r["updated"] or "",
                 domain=r["domain"] or "general",
                 topic=r["topic"] or "",
             )
@@ -366,8 +443,8 @@ class WikiStore:
                 conn.execute(
                     """
                     INSERT INTO pages
-                    (slug, rel_path, page_type, status, project_role, domain, topic, title, summary, tags, sources, updated, char_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (slug, rel_path, page_type, status, project_role, domain, topic, title, summary, tags, sources, created, updated, char_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         page.slug,
@@ -381,6 +458,7 @@ class WikiStore:
                         page.frontmatter.summary,
                         tags_json,
                         sources_json,
+                        page.frontmatter.created or page.frontmatter.updated,
                         page.frontmatter.updated,
                         page.char_count,
                     ),

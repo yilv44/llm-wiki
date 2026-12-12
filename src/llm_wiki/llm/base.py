@@ -5,13 +5,29 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import Callable, TypeVar
+from dataclasses import dataclass, field
+from typing import Any, Callable, TypeVar
 
 from pydantic import BaseModel
 
 from llm_wiki.models import LLMUsage
 
 T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass
+class ToolCallSpec:
+    id: str
+    name: str
+    arguments: str = "{}"
+
+
+@dataclass
+class ChatTurnResult:
+    content: str = ""
+    tool_calls: list[ToolCallSpec] = field(default_factory=list)
+    usage: LLMUsage = field(default_factory=LLMUsage)
+    reasoning: str | None = None
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
 
@@ -61,3 +77,18 @@ class BaseLLMClient(ABC):
     @abstractmethod
     def generate_json(self, system: str, user: str, schema: type[T]) -> tuple[T, LLMUsage]:
         """Generate structured JSON validated against a Pydantic schema."""
+
+    def chat_stream_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str = "auto",
+        on_chunk: Callable[[str], None] | None = None,
+        stage: str = "agent_turn",
+    ) -> ChatTurnResult:
+        """Multi-turn chat supporting OpenAI-format tool calling with live content streaming."""
+        sys_text = "\n\n".join(str(m.get("content") or "") for m in messages if m.get("role") == "system")
+        user_text = "\n\n".join(str(m.get("content") or "") for m in messages if m.get("role") != "system")
+        text, usage = self.generate_text_stream(sys_text, user_text, on_chunk=on_chunk)
+        return ChatTurnResult(content=text, tool_calls=[], usage=usage)

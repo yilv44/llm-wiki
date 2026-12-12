@@ -462,3 +462,106 @@ def test_ask_query_focus_history_and_save_note(tmp_path: Path) -> None:
     saved = read_wiki_page(vault, vault / rel)
     assert saved.frontmatter.domain == "ai-infra"
     assert "[[vllm-paper|vLLM Serving]]" in saved.body
+
+
+def test_agentic_qa_parallel_tools_and_streaming(tmp_path: Path) -> None:
+    from llm_wiki.agent_qa import answer_query_agentic
+    from llm_wiki.llm.base import ChatTurnResult, ToolCallSpec
+    from llm_wiki.radar import RadarItem, RadarStore
+    from llm_wiki.vault import append_log
+
+    class _MockAgentLLM(BaseLLMClient):
+        model_name = "mock-agent"
+
+        def __init__(self) -> None:
+            self.calls: int = 0
+            self.seen_tool_outputs: list[str] = []
+
+        def generate_text(self, system: str, user: str) -> tuple[str, LLMUsage]:
+            return "", LLMUsage()
+
+        def generate_json(self, system: str, user: str, schema: type[T]) -> tuple[T, LLMUsage]:
+            raise NotImplementedError
+
+        def chat_stream_with_tools(self, messages, *, tools=None, tool_choice="auto", on_chunk=None, stage="agent_turn"):
+            self.calls += 1
+            if self.calls == 1:
+                assert tools and len(tools) == 6
+                # Verify static Core Map is present in system prefix
+                assert "Core Non-Project Wiki Map" in messages[0]["content"]
+                return ChatTurnResult(
+                    content="",
+                    tool_calls=[
+                        ToolCallSpec(id="tc_1", name="get_activity_log", arguments='{"since_date": "2026-12-12"}'),
+                        ToolCallSpec(id="tc_2", name="list_pages", arguments='{"created_after": "2026-12-12"}'),
+                        ToolCallSpec(id="tc_3", name="search_radar", arguments='{"since_date": "2026-12-12", "min_score": 8.0}'),
+                        ToolCallSpec(id="tc_4", name="read_page", arguments='{"slug": "new-rl-paper"}'),
+                    ],
+                    usage=LLMUsage(prompt_tokens=1500, cache_hit_tokens=0, cache_miss_tokens=1500, completion_tokens=60, total_tokens=1560),
+                )
+            for m in messages:
+                if m.get("role") == "tool":
+                    self.seen_tool_outputs.append(str(m.get("content") or ""))
+            ans = "今天正式收录了 [[new-rl-paper|New RL Paper]]，此外 Radar 有 1 条高分精选。"
+            if on_chunk:
+                on_chunk(ans)
+            return ChatTurnResult(
+                content=ans,
+                tool_calls=[],
+                usage=LLMUsage(prompt_tokens=2400, cache_hit_tokens=1500, cache_miss_tokens=900, completion_tokens=50, total_tokens=2450),
+            )
+
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Agentic QA Test")
+    cfg = load_config(vault)
+    write_wiki_page(
+        vault,
+        "paper",
+        "old-paper",
+        PageFrontmatter(type="paper", title="Old Paper", domain="agent-memory", created="2026-12-01", updated="2026-12-01"),
+        "# Old Paper\n\nOld content.\n",
+    )
+    write_wiki_page(
+        vault,
+        "paper",
+        "new-rl-paper",
+        PageFrontmatter(type="paper", title="New RL Paper", domain="agentic-rl", created="2026-12-12", updated="2026-12-12"),
+        "# New RL Paper\n\n## Core\nCascaded RL beats baseline.\n",
+    )
+    append_log(vault, "ingest", "New RL Paper", "- Primary: `[[new-rl-paper|New RL Paper]]`")
+    RadarStore(vault).upsert_items(
+        "2026-12-12",
+        [
+            RadarItem(
+                id="rd_hot001",
+                date="2026-12-12",
+                title="vLLM Sleep GPU Sharing",
+                url="https://example.com/vllm",
+                score=8.8,
+                category="ai_infra",
+                status="pending",
+            )
+        ],
+    )
+    WikiStore(vault).rebuild()
+
+    mock = _MockAgentLLM()
+    steps_seen: list[dict] = []
+    chunks_seen: list[str] = []
+    res = answer_query_agentic(
+        vault,
+        cfg,
+        "今天收录了哪些内容？",
+        on_step=steps_seen.append,
+        on_chunk=chunks_seen.append,
+        llm_client=mock,
+    )
+    assert mock.calls == 2
+    assert len(steps_seen) == 4
+    assert "".join(chunks_seen) == res.answer
+    assert any(p.slug == "new-rl-paper" for p in res.pages_used)
+    assert res.route_mode == "agent (1 steps)"
+    joined_tools = "\n".join(mock.seen_tool_outputs)
+    assert "New RL Paper" in joined_tools
+    assert "vLLM Sleep GPU Sharing" in joined_tools
+    assert "Old Paper" not in mock.seen_tool_outputs[1]

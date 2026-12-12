@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from llm_wiki.agent_qa import answer_query_agentic
 from llm_wiki.concepts import archive_or_merge_concept, author_concept_page
 from llm_wiki.config import load_config
 from llm_wiki.inbox import promote_radar_items, pull_gdocs_inbox, stage_inbox_item
@@ -612,7 +613,9 @@ def create_studio_server(
                 if not question:
                     self._send_json(400, {"ok": False, "error": "Empty question"})
                     return
-                fast_mode = bool(body.get("fast", True))
+                mode_arg = str(body.get("mode") or "").strip().lower()
+                if mode_arg not in {"agent", "fast"}:
+                    mode_arg = "fast" if body.get("fast") is True else "agent"
                 domain_arg = str(body.get("domain") or "").strip() or None
                 focus_slug = str(body.get("focus_slug") or "").strip() or None
                 raw_history = body.get("history")
@@ -648,22 +651,39 @@ def create_studio_server(
                             },
                         )
 
+                    def _on_step(step_info: dict[str, Any]) -> None:
+                        self._send_sse_event("step", step_info)
+
                     def _on_chunk(delta: str) -> None:
                         if delta:
                             self._send_sse_event("chunk", {"delta": delta})
 
-                    qres = answer_query(
-                        vault,
-                        cfg,
-                        question,
-                        fast=fast_mode,
-                        stream=True,
-                        domain=domain_arg,
-                        focus_slug=focus_slug,
-                        history=history,
-                        on_retrieved=_on_retrieved,
-                        on_chunk=_on_chunk,
-                    )
+                    if mode_arg == "agent":
+                        qres = answer_query_agentic(
+                            vault,
+                            cfg,
+                            question,
+                            domain=domain_arg,
+                            focus_slug=focus_slug,
+                            history=history,
+                            on_step=_on_step,
+                            on_retrieved=_on_retrieved,
+                            on_chunk=_on_chunk,
+                        )
+                    else:
+                        qres = answer_query(
+                            vault,
+                            cfg,
+                            question,
+                            fast=True,
+                            stream=True,
+                            domain=domain_arg,
+                            focus_slug=focus_slug,
+                            history=history,
+                            on_retrieved=_on_retrieved,
+                            on_chunk=_on_chunk,
+                        )
+
                     self._send_sse_event(
                         "done",
                         {

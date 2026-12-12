@@ -6,12 +6,12 @@
 
   let isOpen = false;
   let isWide = false;
-  let fastMode = true;
+  let askMode = "agent"; // "agent" | "fast"
   let scopeDomain = "all";
   let pinnedSlug = "";
   let streaming = false;
   let abortCtrl = null;
-  let turns = []; // { id, question, answer, pages, retrievalMs, latencyMs, usage, cost, traceId, savedSlug, error }
+  let turns = []; // { question, answer, steps, stepsOpen, pages, retrievalMs, routeMode, latencyMs, usage, cost, traceId, savedSlug, error }
 
   function renderScopeControls() {
     const domSel = document.getElementById("ask-domain-sel");
@@ -48,6 +48,28 @@
     }
   }
 
+  function renderAgentStepsBar(steps, turnIdx, isStreamingTurn, isOpenFlag) {
+    if (!steps || !steps.length) return "";
+    const totalMs = steps.reduce((a, s) => a + Number(s.elapsed_ms || 0), 0);
+    const openCls = isOpenFlag ? "open" : "";
+    const headIcon = isStreamingTurn ? `<span class="radar-spinner sm"></span>` : "🤖";
+    const rows = steps.map(st => `
+      <div class="ask-step-row">
+        <span class="ask-step-ok">✓</span>
+        <span class="ask-step-label">${esc(st.label || st.tool)}</span>
+        <span class="ask-step-sum">${esc(st.summary || "")}</span>
+        <span class="mono ask-step-ms">${Number(st.elapsed_ms || 0)}ms</span>
+      </div>
+    `).join("");
+    return `<div class="ask-steps ${openCls}" data-steps-turn="${turnIdx}">
+      <div class="ask-steps-head" data-toggle-steps="${turnIdx}">
+        <span>${headIcon} 自主调用 ${steps.length} 个工具（本地 ${totalMs}ms）</span>
+        <span class="ask-steps-chev">▾</span>
+      </div>
+      <div class="ask-steps-body">${rows}</div>
+    </div>`;
+  }
+
   function renderTurnRetrievedBar(pages, retrievalMs, routeMode) {
     if (!pages || !pages.length) return "";
     const chips = pages.map(p => {
@@ -57,10 +79,12 @@
         <span>${esc(p.title.slice(0, 26))}${p.title.length > 26 ? "…" : ""}</span>
       </a>`;
     }).join("");
-    const msTxt = retrievalMs != null ? `${retrievalMs}ms ` : "";
-    const modeLbl = routeMode === "fts5" ? "SQLite BM25" : (routeMode || "hybrid");
+    const isAgent = String(routeMode || "").startsWith("agent");
+    const hdr = isAgent
+      ? `📚 查阅/引用 ${pages.length} 篇笔记（${esc(routeMode)}）`
+      : `🔎 ${retrievalMs != null ? `${retrievalMs}ms ` : ""}召回 ${pages.length} 篇参考（${esc(routeMode || "SQLite BM25")}）`;
     return `<div class="ask-retrieved">
-      <div class="ask-retrieved-head">🔎 ${esc(msTxt)}召回 ${pages.length} 篇参考（${esc(modeLbl)}）</div>
+      <div class="ask-retrieved-head">${hdr}</div>
       <div class="ask-ref-list">${chips}</div>
     </div>`;
   }
@@ -70,6 +94,15 @@
       el.addEventListener("click", e => {
         e.preventDefault();
         S.router.navigateToPage(el.dataset.askSlug);
+      });
+    });
+    container.querySelectorAll("[data-toggle-steps]").forEach(el => {
+      el.addEventListener("click", () => {
+        const idx = Number(el.dataset.toggleSteps);
+        if (turns[idx]) {
+          turns[idx].stepsOpen = !turns[idx].stepsOpen;
+          el.closest(".ask-steps")?.classList.toggle("open", turns[idx].stepsOpen);
+        }
       });
     });
     S.md.bindWikilinks(container);
@@ -82,16 +115,16 @@
     if (!turns.length) {
       const curPage = S.state.currentSlug ? resolveSlug(S.state.currentSlug) : null;
       const prompts = [
-        curPage ? `总结《${curPage.title.slice(0, 24)}》的核心机制、关键取舍和适用边界` : null,
-        "对比知识库中 AI Infra 训练/推理框架的核心架构取舍",
-        "梳理 Agent Memory 检索与记忆巩固路线的核心演进与对比",
-        "总结我项目里已经验证有效的关键决策（Active ADR）",
+        "今天收录了哪些内容？有哪些 Radar 高分精选还没编译？",
+        curPage ? `总结《${curPage.title.slice(0, 24)}》的核心机制、关键取舍和关联页面` : null,
+        "对比知识库中 Agent Memory 几条结构化长期记忆路线的核心取舍",
+        "盘点 Agentic RL 和 AI Infra 领域已有笔记，还缺哪些值得补的核心概念？",
       ].filter(Boolean);
 
       box.innerHTML = `<div class="ask-empty">
         <div class="ask-empty-icon">✦</div>
-        <div class="ask-empty-title">向你的个人研究知识库提问</div>
-        <div class="ask-empty-sub">52ms 本地检索召回 + DeepSeek 实时流式解答，所有结论均带可点击 <code>[[引用]]</code>，点击直接在左侧打开原文对照。</div>
+        <div class="ask-empty-title">个人研究 Agent · Ask Wiki</div>
+        <div class="ask-empty-sub">常驻全库精简地图 + 6 个本地工具（SQLite 筛选 / 全文+图谱检索 / 精读 / 活动日志 / Radar），自主查库、流式作答，点击 <code>[[引用]]</code> 直接在左侧打开原文。</div>
         <div class="ask-starter-list">
           ${prompts.map(q => `<button class="ask-starter-btn" data-starter="${esc(q)}">${esc(q)}</button>`).join("")}
         </div>
@@ -110,14 +143,23 @@
       const isLastStreaming = streaming && idx === turns.length - 1;
       const metaBits = [];
       if (t.latencyMs) metaBits.push(`${(t.latencyMs / 1000).toFixed(1)}s`);
-      if (t.usage && t.usage.total_tokens) metaBits.push(`${fmtNum(t.usage.total_tokens)} tok`);
+      if (t.usage && t.usage.total_tokens) {
+        const hitPct = t.usage.prompt_tokens > 0
+          ? Math.round((Number(t.usage.cache_hit_tokens || 0) / t.usage.prompt_tokens) * 100)
+          : 0;
+        metaBits.push(`${fmtNum(t.usage.total_tokens)} tok${hitPct > 0 ? ` (${hitPct}% cache)` : ""}`);
+      }
       if (t.cost != null && t.cost > 0) metaBits.push(fmtCost(t.cost));
+
+      const thinkingText = askMode === "agent"
+        ? (t.steps?.length ? "已获取检索证据，正在组织回答…" : "Agent 正在规划查库步骤…")
+        : "正在检索并组织回答…";
 
       const bodyHtml = t.error
         ? `<div class="ask-error">✕ ${esc(t.error)}</div>`
         : (t.answer
             ? S.md.renderMarkdownHtml(t.answer)
-            : `<div class="ask-thinking"><span class="radar-spinner sm"></span>正在检索并组织回答…</div>`);
+            : `<div class="ask-thinking"><span class="radar-spinner sm"></span>${thinkingText}</div>`);
 
       const saveBtn = t.savedSlug
         ? `<button class="ask-mini-btn saved" data-open-saved="${esc(t.savedSlug)}">✓ 打开已存笔记 →</button>`
@@ -126,6 +168,7 @@
       return `<div class="ask-turn" data-turn-idx="${idx}">
         <div class="ask-q">${esc(t.question)}</div>
         <div class="ask-a">
+          <div class="ask-steps-slot">${renderAgentStepsBar(t.steps, idx, isLastStreaming, t.stepsOpen)}</div>
           <div class="ask-ret-slot">${renderTurnRetrievedBar(t.pages, t.retrievalMs, t.routeMode)}</div>
           <div class="ask-prose prose" data-turn-body="${idx}">${bodyHtml}</div>
           ${!isLastStreaming && t.answer ? `
@@ -224,6 +267,8 @@
     const turn = {
       question,
       answer: "",
+      steps: [],
+      stepsOpen: true,
       pages: [],
       retrievalMs: null,
       routeMode: "",
@@ -259,7 +304,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           question,
-          fast: fastMode,
+          mode: askMode,
           domain: scopeDomain === "all" ? "" : scopeDomain,
           focus_slug: pinnedSlug || "",
           history,
@@ -301,7 +346,17 @@
             continue;
           }
 
-          if (evName === "retrieved") {
+          if (evName === "step") {
+            turn.steps.push(payload);
+            // Reset any brief pre-tool filler before final answer streams
+            turn.answer = "";
+            const stepsSlot = box?.querySelector(`.ask-turn[data-turn-idx="${turnIdx}"] .ask-steps-slot`);
+            if (stepsSlot) {
+              stepsSlot.innerHTML = renderAgentStepsBar(turn.steps, turnIdx, true, turn.stepsOpen);
+              bindMessageLinks(stepsSlot);
+              box.scrollTop = box.scrollHeight;
+            }
+          } else if (evName === "retrieved") {
             turn.pages = payload.pages || [];
             turn.retrievalMs = payload.retrieval_ms;
             turn.routeMode = payload.route_mode || "";
@@ -313,17 +368,20 @@
           } else if (evName === "chunk") {
             turn.answer += payload.delta || "";
             const now = Date.now();
-            if (now - renderTick > 60) {
+            if (now - renderTick > 55) {
               renderTick = now;
               flushBody();
             }
           } else if (evName === "done") {
             if (payload.answer) turn.answer = payload.answer;
             if (payload.pages) turn.pages = payload.pages;
+            if (payload.route_mode) turn.routeMode = payload.route_mode;
             turn.latencyMs = payload.latency_ms || 0;
             turn.usage = payload.usage || null;
             turn.cost = payload.est_cost_cny || 0;
             turn.traceId = payload.trace_id || "";
+            // Auto-collapse steps once answer finishes cleanly to keep focus on the answer
+            if (turn.steps.length > 0) turn.stepsOpen = false;
           } else if (evName === "error") {
             turn.error = payload.error || "回答生成失败";
           }
@@ -383,7 +441,7 @@
     });
     document.querySelectorAll("#ask-mode-switch .ask-mode-btn").forEach(btn => {
       btn.addEventListener("click", () => {
-        fastMode = btn.dataset.fast === "1";
+        askMode = btn.dataset.mode || "agent";
         document.querySelectorAll("#ask-mode-switch .ask-mode-btn").forEach(b => {
           b.classList.toggle("active", b === btn);
         });

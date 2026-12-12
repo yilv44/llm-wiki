@@ -272,6 +272,7 @@ def answer_query(
                 history_block = "## Recent Conversation Context\n\n" + "\n\n".join(lines) + "\n\n"
 
         user_prompt = (
+            f"## Current Date\nToday is `{date.today().isoformat()}`.\n\n"
             f"## Vault Index Overview\n\n{index_snippet}\n\n"
             f"## Selected Wiki Pages ({len(pages)} pages, intent={ret.intent})\n\n{context_block}\n\n"
             f"---\n\n{history_block}## User Question\n\n{question}"

@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import time
 import traceback
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
 from openai import OpenAI
 from pydantic import BaseModel
 
 from llm_wiki.config import LLMSettings
-from llm_wiki.llm.base import BaseLLMClient, parse_pydantic_json
+from llm_wiki.llm.base import BaseLLMClient, ChatTurnResult, ToolCallSpec, parse_pydantic_json
 from llm_wiki.models import LLMUsage
 from llm_wiki.tracing import TraceStore
 
@@ -204,6 +204,134 @@ class OpenAICompatClient(BaseLLMClient):
                     usage=usage,
                     system_prompt=system,
                     user_prompt=user,
+                    raw_response="".join(chunks),
+                    error=str(exc),
+                    error_traceback=traceback.format_exc(),
+                )
+            raise
+
+    def chat_stream_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str = "auto",
+        on_chunk: Callable[[str], None] | None = None,
+        stage: str = "agent_turn",
+    ) -> ChatTurnResult:
+        """Native streaming chat with OpenAI/DeepSeek function calling and full trace logging."""
+        t0 = time.perf_counter()
+        chunks: list[str] = []
+        reasoning_chunks: list[str] = []
+        tc_acc: dict[int, dict[str, str]] = {}
+        usage = LLMUsage()
+
+        req_kwargs: dict[str, Any] = {
+            "model": self.settings.model,
+            "messages": messages,
+            "temperature": self.settings.temperature,
+            "max_tokens": self.settings.max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if tools:
+            req_kwargs["tools"] = tools
+            req_kwargs["tool_choice"] = tool_choice
+
+        sys_dump = "\n\n".join(str(m.get("content") or "") for m in messages if m.get("role") == "system")
+        user_dump = json.dumps([m for m in messages if m.get("role") != "system"], ensure_ascii=False)[:16000]
+
+        try:
+            stream = self._client.chat.completions.create(**req_kwargs)
+            for event in stream:
+                if getattr(event, "usage", None) is not None:
+                    usage = self._extract_usage(event)
+                choices = getattr(event, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+
+                piece = getattr(delta, "content", None)
+                if piece:
+                    chunks.append(piece)
+                    if on_chunk is not None:
+                        on_chunk(piece)
+
+                r_piece = getattr(delta, "reasoning_content", None)
+                if r_piece is None:
+                    extra = getattr(delta, "model_extra", None) or {}
+                    r_piece = extra.get("reasoning_content")
+                if r_piece:
+                    reasoning_chunks.append(str(r_piece))
+
+                for tc_delta in getattr(delta, "tool_calls", None) or []:
+                    idx = int(getattr(tc_delta, "index", 0) or 0)
+                    slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if getattr(tc_delta, "id", None):
+                        slot["id"] = str(tc_delta.id)
+                    fn = getattr(tc_delta, "function", None)
+                    if fn is not None:
+                        if getattr(fn, "name", None):
+                            slot["name"] += str(fn.name)
+                        if getattr(fn, "arguments", None):
+                            slot["arguments"] += str(fn.arguments)
+
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            full_text = "".join(chunks).strip()
+            reasoning = "".join(reasoning_chunks).strip() or None
+            tool_calls = [
+                ToolCallSpec(
+                    id=slot["id"] or f"call_{idx}",
+                    name=slot["name"].strip(),
+                    arguments=slot["arguments"].strip() or "{}",
+                )
+                for idx, slot in sorted(tc_acc.items())
+                if slot["name"].strip()
+            ]
+
+            raw_resp = (
+                json.dumps(
+                    {
+                        "content": full_text,
+                        "tool_calls": [
+                            {"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                if tool_calls
+                else full_text
+            )
+            if self.trace_store is not None:
+                self.trace_store.record_span(
+                    provider=self.settings.provider,
+                    model=self.settings.model,
+                    stage=stage,
+                    attempt=1,
+                    status="ok",
+                    latency_ms=latency_ms,
+                    usage=usage,
+                    system_prompt=sys_dump,
+                    user_prompt=user_dump,
+                    raw_response=raw_resp,
+                    reasoning_content=reasoning,
+                )
+            return ChatTurnResult(content=full_text, tool_calls=tool_calls, usage=usage, reasoning=reasoning)
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if self.trace_store is not None:
+                self.trace_store.record_span(
+                    provider=self.settings.provider,
+                    model=self.settings.model,
+                    stage=stage,
+                    attempt=1,
+                    status="error",
+                    latency_ms=latency_ms,
+                    usage=usage,
+                    system_prompt=sys_dump,
+                    user_prompt=user_dump,
                     raw_response="".join(chunks),
                     error=str(exc),
                     error_traceback=traceback.format_exc(),
