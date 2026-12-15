@@ -565,3 +565,79 @@ def test_agentic_qa_parallel_tools_and_streaming(tmp_path: Path) -> None:
     assert "New RL Paper" in joined_tools
     assert "vLLM Sleep GPU Sharing" in joined_tools
     assert "Old Paper" not in mock.seen_tool_outputs[1]
+
+
+def test_bidirectional_private_git_sync_with_muse_drop_and_secret_guard(tmp_path: Path) -> None:
+    import subprocess
+    from llm_wiki.git_sync import get_vault_git_status, setup_vault_git_sync, sync_vault_git
+    from llm_wiki.radar import RadarStore
+
+    bare_remote = tmp_path / "remote-private.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+
+    vault = tmp_path / "vault"
+    init_vault(vault, vault_name="Muse Sync Vault")
+    cfg = load_config(vault)
+
+    # Plant secrets & heavy raw/ archive that MUST NEVER be committed or pushed
+    (vault / ".env").write_text("DEEPSEEK_API_KEY=sk-secret-do-not-sync\n", encoding="utf-8")
+    (vault / "radar.toml").write_text('gdocs_inbox_id = "private-doc-id"\n', encoding="utf-8")
+    raw_big = vault / "raw" / "projects" / "big.jsonl"
+    raw_big.parent.mkdir(parents=True, exist_ok=True)
+    raw_big.write_text('{"huge": true}\n', encoding="utf-8")
+
+    write_wiki_page(
+        vault,
+        "paper",
+        "vllm-sleep",
+        PageFrontmatter(type="paper", title="vLLM Sleep Mode", domain="ai-infra"),
+        "# vLLM Sleep Mode\n\nFrees GPU memory for RL trainer.\n",
+    )
+
+    setup_vault_git_sync(vault, cfg, remote_url=str(bare_remote), branch="main", include_raw=False)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=vault, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=vault, check=True)
+
+    # 1. Initial push to bare remote
+    res1 = sync_vault_git(vault, cfg, pull=True, push=True, scan_drops=True, use_llm_for_drops=False)
+    assert res1.ok is True, res1.error
+    assert res1.pushed_commits == 1
+
+    # Verify secrets and raw/ are NOT present in the remote repo!
+    tree_out = subprocess.run(
+        ["git", "--git-dir", str(bare_remote), "ls-tree", "-r", "--name-only", "main"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "wiki/papers/vllm-sleep.md" in tree_out
+    assert "README.md" in tree_out
+    assert ".env" not in tree_out
+    assert "radar.toml" not in tree_out
+    assert "raw/projects/big.jsonl" not in tree_out
+    assert ".wiki/" not in tree_out
+
+    # 2. Simulate mobile Meta Muse pushing a new drop note to inbox/drops/ via GitHub
+    muse_clone = tmp_path / "muse-clone"
+    subprocess.run(["git", "clone", str(bare_remote), str(muse_clone)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "muse@example.com"], cwd=muse_clone, check=True)
+    subprocess.run(["git", "config", "user.name", "Muse Mobile"], cwd=muse_clone, check=True)
+    drop_file = muse_clone / "inbox" / "drops" / "2026-12-15-sglang-note.md"
+    drop_file.parent.mkdir(parents=True, exist_ok=True)
+    drop_file.write_text("# SGLang Note\n\nCheck https://github.com/sgl-project/sglang for RadixAttention.\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=muse_clone, check=True)
+    subprocess.run(["git", "commit", "-m", "muse drop: sglang"], cwd=muse_clone, check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=muse_clone, check=True, capture_output=True)
+
+    # 3. Local PC pulls and auto-stages the Muse drop into RadarStore (0 LLM tokens in test)
+    res2 = sync_vault_git(vault, cfg, pull=True, push=True, scan_drops=True, use_llm_for_drops=False)
+    assert res2.ok is True, res2.error
+    assert res2.pulled_commits == 1
+    assert res2.drops_added == 1
+    items = RadarStore(vault).list_items(days=7, status="all")
+    assert any("github.com/sgl-project/sglang" in (it.primary_url or "") for it in items)
+
+    st = get_vault_git_status(vault, cfg)
+    assert st["enabled"] is True
+    assert st["is_git_repo"] is True
+    assert st["dirty_files"] == 0

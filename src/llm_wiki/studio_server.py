@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from llm_wiki.agent_qa import answer_query_agentic
 from llm_wiki.concepts import archive_or_merge_concept, author_concept_page
 from llm_wiki.config import load_config
+from llm_wiki.git_sync import sync_vault_git, watch_vault_git_sync
 from llm_wiki.inbox import promote_radar_items, pull_gdocs_inbox, stage_inbox_item
 from llm_wiki.query import answer_query, save_query_answer
 from llm_wiki.radar import RadarStore, fetch_daily_radar, load_radar_config
@@ -223,6 +224,45 @@ def create_studio_server(
         with build_lock:
             build_editorial_site(vault, out_dir=sdir, trace_limit=trace_limit)
 
+    def _auto_push_vault_async() -> None:
+        try:
+            cfg = load_config(vault)
+            if not (cfg.git_sync.enabled and cfg.git_sync.auto_push and (vault / ".git").exists()):
+                return
+        except Exception:
+            return
+
+        def _bg_push() -> None:
+            try:
+                cfg_now = load_config(vault)
+                if cfg_now.git_sync.enabled and cfg_now.git_sync.auto_push:
+                    sync_vault_git(vault, cfg_now, pull=False, push=True, scan_drops=False)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_push, daemon=True, name="vault-git-autopush").start()
+
+    git_sync_watcher_active = False
+    try:
+        init_cfg = load_config(vault)
+        if init_cfg.git_sync.enabled and (vault / ".git").exists():
+            git_sync_watcher_active = True
+
+            def _on_bg_git_synced(res: Any) -> None:
+                if res.ok and (res.pulled_commits > 0 or res.drops_added > 0):
+                    _rebuild_site()
+                    job_state.finish(res.message)
+
+            threading.Thread(
+                target=watch_vault_git_sync,
+                args=(vault, lambda: load_config(vault)),
+                kwargs={"stop_event": stop_event, "on_synced": _on_bg_git_synced},
+                daemon=True,
+                name="vault-git-sync-watcher",
+            ).start()
+    except Exception:
+        pass
+
     if wechat_listen and load_wechat_session(vault) is not None:
         wechat_listener_active = True
 
@@ -306,6 +346,8 @@ def create_studio_server(
                         "has_gdocs_inbox": bool(rcfg.gdocs_inbox_id.strip()),
                         "has_wechat_session": load_wechat_session(vault) is not None,
                         "wechat_listening": wechat_listener_active,
+                        "git_sync_enabled": bool(cfg.git_sync.enabled and (vault / ".git").exists()),
+                        "git_sync_watching": git_sync_watcher_active,
                         "job": job_state.snapshot(),
                     },
                 )
@@ -440,6 +482,8 @@ def create_studio_server(
                         ]
                         msg = f"编译完成：成功 {ok_cnt} 条" + (f"，失败 {fail_cnt} 条" if fail_cnt else "")
                         job_state.finish(msg, results=results_json, error=(ok_cnt == 0 and fail_cnt > 0))
+                        if ok_cnt > 0:
+                            _auto_push_vault_async()
                     except Exception as exc:
                         job_state.finish(f"编译出错：{exc}", error=True)
 
@@ -601,6 +645,7 @@ def create_studio_server(
                             f"{verb}：{res.title}",
                             results=[{"id": res.slug, "title": res.title, "ok": True, "slug": res.slug}],
                         )
+                        _auto_push_vault_async()
                     except Exception as exc:
                         job_state.finish(f"概念生成失败：{exc}", error=True)
 
@@ -741,6 +786,7 @@ def create_studio_server(
                         trace_id=trace_id,
                     )
                     _rebuild_site()
+                    _auto_push_vault_async()
                     self._send_json(200, {"ok": True, "slug": slug, "rel_path": rel_path})
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
@@ -755,6 +801,7 @@ def create_studio_server(
                 try:
                     res = archive_or_merge_concept(vault, slug_arg, merge_into=merge_into)
                     _rebuild_site()
+                    _auto_push_vault_async()
                     self._send_json(
                         200,
                         {
@@ -766,6 +813,31 @@ def create_studio_server(
                     )
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if parsed.path == "/api/sync/git":
+                if not job_state.try_start("git_sync", "正在与私有 GitHub 双向同步（拉取 inbox/drops 并推送最新 Wiki）…", total=1):
+                    self._send_json(
+                        409,
+                        {"ok": False, "error": "Another task is already running", "job": job_state.snapshot()},
+                    )
+                    return
+
+                def _run_git_sync() -> None:
+                    try:
+                        cfg_now = load_config(vault)
+                        res = sync_vault_git(vault, cfg_now, pull=True, push=True, scan_drops=True)
+                        if res.ok:
+                            if res.pulled_commits > 0 or res.drops_added > 0:
+                                _rebuild_site()
+                            job_state.finish(res.message)
+                        else:
+                            job_state.finish(f"GitHub 同步失败：{res.error}", error=True)
+                    except Exception as exc:
+                        job_state.finish(f"GitHub 同步出错：{exc}", error=True)
+
+                threading.Thread(target=_run_git_sync, daemon=True).start()
+                self._send_json(202, {"ok": True, "job": job_state.snapshot()})
                 return
 
             self._send_json(404, {"ok": False, "error": "Unknown API endpoint"})

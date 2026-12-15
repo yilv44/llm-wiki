@@ -377,7 +377,7 @@
 
   function updateRadarActionButtons() {
     const cnt = radarSelected.size;
-    const { interactiveMode, hasWechatSession, wechatListening } = S.state;
+    const { interactiveMode, hasWechatSession, wechatListening, gitSyncEnabled, gitSyncWatching } = S.state;
     const running = currentJob?.status === "running";
 
     const promoteBtn = document.getElementById("btn-radar-promote");
@@ -385,6 +385,7 @@
     const fetchBtn = document.getElementById("btn-radar-fetch");
     const wechatBtn = document.getElementById("btn-pull-wechat");
     const gdocBtn = document.getElementById("btn-pull-gdoc");
+    const gitBtn = document.getElementById("btn-sync-git");
     const inboxBtn = document.getElementById("btn-toggle-inbox");
 
     if (running && currentJob?.kind === "promote") {
@@ -407,6 +408,20 @@
       wechatBtn.title = hasWechatSession ? "拉取微信 ClawBot 未读转发与截图" : "请先运行 uv run wiki wechat login 扫码绑定";
     }
     gdocBtn.disabled = !interactiveMode || running;
+    if (gitBtn) {
+      gitBtn.disabled = !interactiveMode || !gitSyncEnabled || running;
+      if (gitSyncWatching) {
+        gitBtn.textContent = "⇄ GitHub 自动同步";
+        gitBtn.style.borderColor = "var(--accent)";
+        gitBtn.style.color = "var(--accent)";
+        gitBtn.title = "后台已开启私有 GitHub 双向自动同步（点击立即同步一次）";
+      } else {
+        gitBtn.textContent = "⇄ 同步 GitHub";
+        gitBtn.title = gitSyncEnabled
+          ? "立即与私有 GitHub 双向同步（拉取 inbox/drops 并推送最新 Wiki）"
+          : "运行 uv run wiki sync setup --remote-url <私有仓库URL> 开启 Muse 双向同步";
+      }
+    }
     inboxBtn.disabled = !interactiveMode;
     dismissBtn.disabled = !interactiveMode || cnt === 0;
   }
@@ -1196,6 +1211,22 @@
     }
   }
 
+  async function triggerGitSync() {
+    if (currentJob?.status === "running") {
+      showToast("已有后台任务运行中，请稍候");
+      pulseDockAttention();
+      return;
+    }
+    const { ok, status, data } = await postJson("/api/sync/git", {});
+    if (data.job) applyJobSnapshot(data.job);
+    if (ok) {
+      startJobPolling();
+    } else if (status === 409) {
+      showToast("已有后台任务运行中，请稍候");
+      pulseDockAttention();
+    }
+  }
+
   async function probeInteractiveServer() {
     if (!location.protocol.startsWith("http")) return;
     try {
@@ -1207,6 +1238,8 @@
         S.state.hasGdocsInbox = Boolean(data.has_gdocs_inbox);
         S.state.hasWechatSession = Boolean(data.has_wechat_session);
         S.state.wechatListening = Boolean(data.wechat_listening);
+        S.state.gitSyncEnabled = Boolean(data.git_sync_enabled);
+        S.state.gitSyncWatching = Boolean(data.git_sync_watching);
         const pill = document.getElementById("radar-mode-pill");
         pill.textContent = S.state.wechatListening ? "● 本地交互 + 微信实时监听" : "● 本地交互已就绪";
         pill.classList.add("live");
@@ -1329,6 +1362,7 @@
     document.getElementById("btn-radar-fetch").addEventListener("click", triggerRadarFetch);
     document.getElementById("btn-pull-wechat").addEventListener("click", triggerPullWechat);
     document.getElementById("btn-pull-gdoc").addEventListener("click", triggerPullGdoc);
+    document.getElementById("btn-sync-git")?.addEventListener("click", triggerGitSync);
     document.getElementById("btn-radar-promote").addEventListener("click", () => triggerRadarPromote([...radarSelected]));
     document.getElementById("btn-radar-dismiss").addEventListener("click", () => triggerRadarDismiss([...radarSelected], { advanceFocus: true }));
     document.getElementById("btn-toggle-inbox").addEventListener("click", () => {

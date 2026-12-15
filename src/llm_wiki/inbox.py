@@ -880,6 +880,8 @@ def scan_inbox_drops(
     for fpath in sorted(drops_dir.rglob("*")):
         if not fpath.is_file():
             continue
+        if fpath.name.startswith(".") or fpath.name.lower() in {"readme.md", "agents.md"}:
+            continue
         suffix = fpath.suffix.lower()
         if suffix not in {".pdf", ".md", ".txt"}:
             continue

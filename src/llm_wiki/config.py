@@ -123,6 +123,17 @@ class TraceSettings(BaseModel):
     price_output_per_1m_cny: float = Field(default=3.0, ge=0.0)
 
 
+class GitSyncSettings(BaseModel):
+    enabled: bool = False
+    remote: str = "origin"
+    branch: str = "main"
+    auto_push: bool = True
+    poll_interval_seconds: int = Field(default=120, ge=15, le=3600)
+    auto_compile_drops: bool = False
+    include_raw: bool = False
+    commit_prefix: str = "wiki sync"
+
+
 class WikiConfig(BaseModel):
     vault: VaultSettings = Field(default_factory=VaultSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
@@ -130,6 +141,7 @@ class WikiConfig(BaseModel):
     compile: CompileSettings = Field(default_factory=CompileSettings)
     query: QuerySettings = Field(default_factory=QuerySettings)
     trace: TraceSettings = Field(default_factory=TraceSettings)
+    git_sync: GitSyncSettings = Field(default_factory=GitSyncSettings)
 
     @classmethod
     def with_preset(

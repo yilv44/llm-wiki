@@ -45,6 +45,8 @@
     hasGdocsInbox: false,
     hasWechatSession: false,
     wechatListening: false,
+    gitSyncEnabled: false,
+    gitSyncWatching: false,
   };
 
   const esc = s =>

@@ -44,6 +44,7 @@ from llm_wiki.inbox import (
     scan_inbox_drops,
     stage_inbox_item,
 )
+from llm_wiki.git_sync import get_vault_git_status, setup_vault_git_sync, sync_vault_git
 from llm_wiki.lint import run_deterministic_lint
 from llm_wiki.mcp_server import run_mcp_stdio
 from llm_wiki.media import backfill_vault_figures
@@ -105,6 +106,8 @@ concept_app = typer.Typer(help="Author standalone Concept Encyclopedia entries, 
 app.add_typer(concept_app, name="concept")
 media_app = typer.Typer(help="Extract and backfill representative architecture figures for papers and articles.")
 app.add_typer(media_app, name="media")
+sync_app = typer.Typer(help="Bidirectional private GitHub sync for mobile AI assistants (e.g. Meta Muse).")
+app.add_typer(sync_app, name="sync")
 
 
 VaultOpt = Annotated[
@@ -1662,6 +1665,78 @@ def media_backfill(
     console.print(f"[bold]Backfill complete:[/bold] {ok_cnt}/{len(results)} page(s) updated.")
     if ok_cnt > 0 and rebuild_site:
         build_editorial_site(vp)
+
+
+@sync_app.command("setup")
+def sync_setup(
+    remote_url: Annotated[Optional[str], typer.Option("--remote-url", "-u", help="Private GitHub repository URL (HTTPS or SSH).")] = None,
+    remote: Annotated[str, typer.Option("--remote", help="Git remote name.")] = "origin",
+    branch: Annotated[str, typer.Option("--branch", "-b", help="Git branch name.")] = "main",
+    poll_interval: Annotated[int, typer.Option("--poll-interval", help="Background pull interval in seconds.")] = 120,
+    auto_compile: Annotated[bool, typer.Option("--auto-compile/--no-auto-compile", help="Auto-compile new inbox/drops files pulled from GitHub.")] = False,
+    include_raw: Annotated[bool, typer.Option("--include-raw/--no-include-raw", help="Also track raw/ folder (default: False to keep cloud repo lean).")] = False,
+    vault: VaultOpt = None,
+) -> None:
+    """Initialize safe private GitHub sync in your vault (hardens .gitignore & writes Muse guide README)."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    info = setup_vault_git_sync(
+        vp,
+        cfg,
+        remote_url=remote_url,
+        remote_name=remote,
+        branch=branch,
+        poll_interval_seconds=poll_interval,
+        auto_compile_drops=auto_compile,
+        include_raw=include_raw,
+        enable=None,
+    )
+    console.print(
+        Panel.fit(
+            f"[green]Vault Git Sync configured[/green]\n"
+            f"Remote: `{info['remote']}` -> `{info['remote_url'] or '(not set yet — pass --remote-url)'}`\n"
+            f"Branch: `{info['branch']}` | Poll: {poll_interval}s | Auto-compile drops: {auto_compile} | Include raw/: {include_raw}\n"
+            f"Muse Guide written: `{info['readme_path']}`\n"
+            f"Protected in `.gitignore`: `.env`, `.wiki/`, `radar.toml`" + (", `raw/`" if not include_raw else ""),
+            title="wiki sync setup",
+        )
+    )
+
+
+@sync_app.command("status")
+def sync_status(vault: VaultOpt = None) -> None:
+    """Show private GitHub sync status for the vault."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    st = get_vault_git_status(vp, cfg)
+    console.print(
+        Panel.fit(
+            f"Enabled: [bold]{st['enabled']}[/bold] | Git repo: {st['is_git_repo']}\n"
+            f"Remote: `{st['remote']}` -> `{st['remote_url'] or '(none)'}` (branch `{st['branch']}`)\n"
+            f"Uncommitted files: {st['dirty_files']} | Poll interval: {st['poll_interval_seconds']}s | Auto-compile drops: {st['auto_compile_drops']}",
+            title="wiki sync status",
+        )
+    )
+
+
+@sync_app.command("now")
+def sync_now(
+    pull: Annotated[bool, typer.Option("--pull/--no-pull", help="Fetch and pull remote changes first.")] = True,
+    push: Annotated[bool, typer.Option("--push/--no-push", help="Commit and push local changes.")] = True,
+    rebuild_site: Annotated[bool, typer.Option("--site/--no-site", help="Rebuild Editorial Studio site if new drops arrived.")] = True,
+    vault: VaultOpt = None,
+) -> None:
+    """Run one immediate pull -> scan inbox/drops -> push sync cycle with your private GitHub repo."""
+    vp = _ensure_vault_exists(vault)
+    cfg = load_config(vp)
+    res = sync_vault_git(vp, cfg, pull=pull, push=push, scan_drops=True)
+    if res.ok:
+        console.print(f"[green]{escape(res.message)}[/green]")
+        if rebuild_site and (res.pulled_commits > 0 or res.drops_added > 0):
+            build_editorial_site(vp)
+    else:
+        console.print(f"[red]Sync failed:[/red] {escape(res.error)}")
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":
